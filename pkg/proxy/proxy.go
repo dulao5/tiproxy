@@ -58,6 +58,7 @@ type SQLServer struct {
 	cpt               capture.Capture
 	meter             backend.Meter
 	dialer            BackendDialer
+	shadowMgr         *backend.ShadowManager
 	wg                waitgroup.WaitGroup
 	cancelFunc        context.CancelFunc
 	// shuttingDown is set at the beginning of PreClose. The connections report it to the clients
@@ -143,6 +144,10 @@ func (s *SQLServer) reset(cfg *config.Config) {
 
 func (s *SQLServer) SetBackendDialer(dialer BackendDialer) {
 	s.dialer = dialer
+}
+
+func (s *SQLServer) SetShadowManager(shadowMgr *backend.ShadowManager) {
+	s.shadowMgr = shadowMgr
 }
 
 func (s *SQLServer) Run(ctx context.Context, cfgch <-chan *config.Config) {
@@ -253,6 +258,7 @@ func (s *SQLServer) onConn(ctx context.Context, conn net.Conn, addr string) {
 				ConnBufferSize:      s.mu.connBufferSize,
 				FromPublicEndpoints: s.fromPublicEndpoint,
 				ShuttingDown:        s.shuttingDown.Load,
+				ShadowMgr:           s.shadowMgr,
 				DialContext: func(ctx context.Context, backendInst router.BackendInst, addr string) (net.Conn, error) {
 					if s.dialer != nil {
 						return s.dialer.DialContext(ctx, "tcp", addr, backendInst.ClusterName())
@@ -399,7 +405,7 @@ func (s *SQLServer) Close() error {
 	s.mu.RLock()
 	s.logger.Info("force closing connections", zap.Int("conn_count", len(s.mu.clients)))
 	for _, conn := range s.mu.clients {
-		if err := conn.Close(); err != nil {
+		if err := conn.ForceClose(); err != nil {
 			s.logger.Warn("close connection error", zap.Error(err))
 		}
 	}

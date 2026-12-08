@@ -611,6 +611,9 @@ func (br *BackendReader) fetchBackendTopology(ctx context.Context) (map[string]*
 func addrsFromTopology(backends map[string]*infosync.TiDBTopologyInfo, excludeZones []string) []string {
 	addrs := make([]string, 0, len(backends))
 	for _, backend := range backends {
+		if backend.IsReadOnly() {
+			continue
+		}
 		if len(excludeZones) > 0 {
 			if slices.Contains(excludeZones, backend.Labels[config.LocationLabelName]) {
 				continue

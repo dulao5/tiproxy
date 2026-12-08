@@ -52,6 +52,7 @@ type Server struct {
 	healthMgr        *health.Manager
 	shadowObserver   observer.BackendObserver
 	shadowPool       *observer.ShadowPool
+	shadowManager    *backend.ShadowManager
 	// HTTP client
 	httpCli *http.Client
 	// HTTP server
@@ -169,6 +170,7 @@ func NewServer(ctx context.Context, sctx *sctx.Context) (srv *Server, err error)
 
 	// setup shadow backend observer & pool (read-only backends only)
 	{
+		// Shadow backend health checks use default intervals independently of [proxy.health-check].
 		shadowHCCfg := config.NewDefaultHealthCheckConfig()
 		shadowFetcher := observer.NewShadowFetcher(srv.clusterManager, srv.configManager, lg.Named("shadow_fetcher"))
 		shadowHC := observer.NewShadowHealthCheckWithNetwork(srv.clusterManager.NetworkRouter(), shadowHCCfg, lg.Named("shadow_hc"))
@@ -176,6 +178,13 @@ func NewServer(ctx context.Context, sctx *sctx.Context) (srv *Server, err error)
 		srv.shadowPool = observer.NewShadowPool(lg.Named("shadow_pool"))
 		srv.shadowPool.Init(ctx, srv.shadowObserver, srv.configManager, srv.configManager.WatchConfig())
 		srv.shadowObserver.Start(ctx)
+		srv.shadowManager = backend.NewShadowManager(
+			lg.Named("shadow"),
+			srv.shadowPool,
+			srv.configManager,
+			srv.clusterManager.NetworkRouter().DialContext,
+			srv.certManager.SQLTLS,
+		)
 	}
 
 	var hsHandler backend.HandshakeHandler
@@ -208,6 +217,7 @@ func NewServer(ctx context.Context, sctx *sctx.Context) (srv *Server, err error)
 			return
 		}
 		srv.proxy.SetBackendDialer(srv.clusterManager.NetworkRouter())
+		srv.proxy.SetShadowManager(srv.shadowManager)
 		srv.proxy.Run(ctx, srv.configManager.WatchConfig())
 	}
 
@@ -219,6 +229,7 @@ func NewServer(ctx context.Context, sctx *sctx.Context) (srv *Server, err error)
 		BackendReader: srv.clusterManager.MetricsQuerier(),
 		ReplayJobMgr:  srv.replay,
 		Health:        srv.healthMgr,
+		Shadow:        srv.shadowManager,
 	}
 	if srv.apiServer, err = api.NewServer(cfg.API, lg.Named("api"), mgrs, handler, ready); err != nil {
 		return

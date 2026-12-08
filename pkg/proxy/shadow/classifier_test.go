@@ -293,16 +293,29 @@ func TestClassifierReviewFixes(t *testing.T) {
 
 	t.Run("SET value full inspection", func(t *testing.T) {
 		res := c.ClassifySQL("SET @x = NEXTVAL(seq_a)", opts)
-		require.Equal(t, ShadowClassExclude, res.Class)
-		require.Equal(t, SkipReasonWrite, res.SkipReason)
+		require.Equal(t, ShadowClassPinSession, res.Class)
+		require.Equal(t, PinReasonUserVarAssign, res.PinReason)
+		require.True(t, res.PinRecoverableAtTxn)
 		require.True(t, res.MarksTxnDirty)
 
 		res = c.ClassifySQL("SET @x = (SELECT a FROM t WHERE id = 1 FOR UPDATE)", ClassifyOptions{InExplicitTxn: true, AllowExplicitTxn: true})
-		require.Equal(t, ShadowClassExclude, res.Class)
-		require.Equal(t, SkipReasonWrite, res.SkipReason)
+		require.Equal(t, ShadowClassPinSession, res.Class)
+		require.Equal(t, PinReasonUserVarAssign, res.PinReason)
+		require.True(t, res.PinRecoverableAtTxn)
 		require.True(t, res.MarksTxnDirty)
 
-		res = c.ClassifySQL("SET @x = SLEEP(10)", opts)
+		res = c.ClassifySQL("SET sql_mode = '', @x = SLEEP(10)", opts)
+		require.Equal(t, ShadowClassPinSession, res.Class)
+		require.Equal(t, PinReasonUserVarAssign, res.PinReason)
+		require.True(t, res.PinRecoverableAtTxn)
+
+		// SET autocommit = 1 inside an active txn implicitly commits it.
+		res = c.ClassifySQL("SET autocommit = 1", ClassifyOptions{InExplicitTxn: true, AllowExplicitTxn: true})
+		require.Equal(t, ShadowClassStateSync, res.Class)
+		require.True(t, res.EndsTxn)
+
+		// DO SLEEP(1) uses SkipReasonSideEffectFunc.
+		res = c.ClassifySQL("DO SLEEP(1)", opts)
 		require.Equal(t, ShadowClassExclude, res.Class)
 		require.Equal(t, SkipReasonSideEffectFunc, res.SkipReason)
 

@@ -67,6 +67,7 @@ type Managers struct {
 	BackendReader BackendReader
 	ReplayJobMgr  mgrrp.JobManager
 	Health        healthChecker
+	Shadow        ShadowStatusProvider
 }
 
 type Server struct {
@@ -246,6 +247,7 @@ func (h *Server) registerAPI(g *gin.RouterGroup) {
 	h.registerDebug(g.Group("debug"))
 	h.registerBackend(g.Group("backend"))
 	h.registerTraffic(g.Group("traffic"))
+	h.registerShadow(g.Group("shadow"))
 }
 
 func (h *Server) Close() error {

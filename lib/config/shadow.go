@@ -28,17 +28,24 @@ const (
 
 // ShadowConfig configures asynchronous shadow-read routing to read-only backends.
 type ShadowConfig struct {
-	Enabled            bool          `yaml:"enabled" toml:"enabled" json:"enabled" reloadable:"true"`
-	TsMode             string        `yaml:"ts-mode" toml:"ts-mode" json:"ts-mode" reloadable:"true"`
-	SkipPkUkPointGet   bool          `yaml:"skip-pk-uk-point-get" toml:"skip-pk-uk-point-get" json:"skip-pk-uk-point-get" reloadable:"true"`
-	Backends           []string      `yaml:"backends,omitempty" toml:"backends,omitempty" json:"backends,omitempty" reloadable:"true"`
-	IncludeExplain     bool          `yaml:"include-explain" toml:"include-explain" json:"include-explain" reloadable:"true"`
-	SafeLastStmtState  bool          `yaml:"safe-last-stmt-state" toml:"safe-last-stmt-state" json:"safe-last-stmt-state" reloadable:"true"`
-	SampleRate         float64       `yaml:"sample-rate" toml:"sample-rate" json:"sample-rate" reloadable:"true"`
-	MaxConnQueueLen    int           `yaml:"max-conn-queue-len" toml:"max-conn-queue-len" json:"max-conn-queue-len" reloadable:"true"`
-	MaxConnQueueBytes  int64         `yaml:"max-conn-queue-bytes" toml:"max-conn-queue-bytes" json:"max-conn-queue-bytes" reloadable:"true"`
-	MaxTotalQueueBytes int64         `yaml:"max-total-queue-bytes" toml:"max-total-queue-bytes" json:"max-total-queue-bytes" reloadable:"true"`
-	MaxConcurrency     int           `yaml:"max-concurrency" toml:"max-concurrency" json:"max-concurrency" reloadable:"true"`
+	Enabled          bool   `yaml:"enabled" toml:"enabled" json:"enabled" reloadable:"true"`
+	TsMode           string `yaml:"ts-mode" toml:"ts-mode" json:"ts-mode" reloadable:"true"`
+	SkipPkUkPointGet bool   `yaml:"skip-pk-uk-point-get" toml:"skip-pk-uk-point-get" json:"skip-pk-uk-point-get" reloadable:"true"`
+	// Backends is an optional static list of shadow backend SQL addresses ("host:port").
+	// Unlike PD-discovered read-only backends, static entries have no status port and skip
+	// the HTTP /config signing-cert probe; operators using static Backends must ensure each
+	// target node is configured with security.session-token-signing-cert and is not listed
+	// in any primary namespace's static backend.instances.
+	Backends          []string `yaml:"backends,omitempty" toml:"backends,omitempty" json:"backends,omitempty" reloadable:"true"`
+	IncludeExplain    bool     `yaml:"include-explain" toml:"include-explain" json:"include-explain" reloadable:"true"`
+	SafeLastStmtState bool     `yaml:"safe-last-stmt-state" toml:"safe-last-stmt-state" json:"safe-last-stmt-state" reloadable:"true"`
+	SampleRate        float64  `yaml:"sample-rate" toml:"sample-rate" json:"sample-rate" reloadable:"true"`
+	// MaxConnQueueLen applies to newly created client connections.
+	MaxConnQueueLen    int   `yaml:"max-conn-queue-len" toml:"max-conn-queue-len" json:"max-conn-queue-len" reloadable:"true"`
+	MaxConnQueueBytes  int64 `yaml:"max-conn-queue-bytes" toml:"max-conn-queue-bytes" json:"max-conn-queue-bytes" reloadable:"true"`
+	MaxTotalQueueBytes int64 `yaml:"max-total-queue-bytes" toml:"max-total-queue-bytes" json:"max-total-queue-bytes" reloadable:"true"`
+	// MaxConcurrency is fixed at process startup.
+	MaxConcurrency     int           `yaml:"max-concurrency" toml:"max-concurrency" json:"max-concurrency" reloadable:"false"`
 	ExecTimeout        time.Duration `yaml:"exec-timeout" toml:"exec-timeout" json:"exec-timeout" reloadable:"true"`
 	TokenVerifyTimeout time.Duration `yaml:"token-verify-timeout" toml:"token-verify-timeout" json:"token-verify-timeout" reloadable:"true"`
 	MaxQueueAge        time.Duration `yaml:"max-queue-age" toml:"max-queue-age" json:"max-queue-age" reloadable:"true"`

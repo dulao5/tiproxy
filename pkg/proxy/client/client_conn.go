@@ -20,6 +20,7 @@ type ClientConnection struct {
 	logger            *zap.Logger
 	frontendTLSConfig *tls.Config   // the TLS config to connect to clients.
 	backendTLSConfig  *tls.Config   // the TLS config to connect to TiDB server.
+	rawConn           net.Conn      // underlying client socket for safe cross-goroutine ForceClose.
 	pkt               pnet.PacketIO // a helper to read and write data in packet format.
 	connMgr           *backend.BackendConnManager
 }
@@ -38,6 +39,7 @@ func NewClientConnection(logger *zap.Logger, conn net.Conn, frontendTLSConfig *t
 		logger:            logger,
 		frontendTLSConfig: frontendTLSConfig,
 		backendTLSConfig:  backendTLSConfig,
+		rawConn:           conn,
 		pkt:               pkt,
 		connMgr:           bemgr,
 	}
@@ -87,6 +89,21 @@ func (cc *ClientConnection) GracefulClose() {
 // CheckBackend applies backend health policy and probes an idle backend connection when due.
 func (cc *ClientConnection) CheckBackend() {
 	cc.connMgr.CheckBackend()
+}
+
+// ForceClose interrupts blocked client and backend socket I/O from another goroutine
+// (such as SQLServer.Close) without resetting or returning pooled bufio buffers owned by
+// the connection goroutine; the connection goroutine's deferred Close() releases
+// those buffers and closes connMgr once Run exits.
+func (cc *ClientConnection) ForceClose() error {
+	cc.connMgr.InterruptBackend()
+	if cc.rawConn == nil {
+		return nil
+	}
+	if err := cc.rawConn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
 }
 
 func (cc *ClientConnection) Close() error {

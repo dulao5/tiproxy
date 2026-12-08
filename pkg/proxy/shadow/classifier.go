@@ -5,6 +5,7 @@ package shadow
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -391,6 +392,9 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 				StmtKind:            "do",
 			}
 		}
+		if v.hasBlockingFunc || v.hasSideEffectFunc {
+			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonSideEffectFunc, StmtKind: "do"}
+		}
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonUnsupportedCmd, StmtKind: "do"}
 
 	case *ast.ShowStmt:
@@ -555,32 +559,38 @@ func classifyInnerReadOnly(stmt ast.StmtNode, opts ClassifyOptions) ClassifyResu
 
 func classifySetStmt(s *ast.SetStmt, opts ClassifyOptions) ClassifyResult {
 	pinRecoverable := false
+	marksTxnDirty := false
+	endsTxn := false
+	stmtKind := "set"
 	for _, v := range s.Variables {
 		if v.IsGlobal {
 			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, StmtKind: "set_global"}
+		}
+		if v.IsSystem && strings.EqualFold(v.Name, "autocommit") && opts.InExplicitTxn && isTruthyAutocommitExpr(v.Value) {
+			// SET autocommit = 1 inside an active transaction implicitly commits it.
+			endsTxn = true
 		}
 		if v.Value == nil {
 			continue
 		}
 		insp := inspectNode(v.Value, opts.CurrentDB)
-		// Locks, file writes, or sequence allocations must never run on the shadow backend
-		// and invalidate in-txn shadow consistency.
+		// Locks, file writes, sequence allocations, or blocking functions (SLEEP/BENCHMARK)
+		// must never execute on the shadow backend, AND the SET itself still mutates
+		// primary session/user variables (possibly alongside sibling assignments like
+		// sql_mode), so pin for txn-boundary resync while marking any active txn dirty.
 		if insp.hasLockRead || insp.hasIntoFile || insp.hasSeqWrite {
-			return ClassifyResult{
-				Class:         ShadowClassExclude,
-				SkipReason:    SkipReasonWrite,
-				MarksTxnDirty: true,
-				StmtKind:      "set_side_effect",
-			}
+			pinRecoverable = true
+			marksTxnDirty = true
+			stmtKind = "set_side_effect"
+			continue
 		}
-		// Blocking calls (SLEEP / BENCHMARK) must not stall the shadow connection.
 		if insp.hasBlockingFunc {
-			return ClassifyResult{
-				Class:         ShadowClassExclude,
-				SkipReason:    SkipReasonSideEffectFunc,
-				MarksTxnDirty: opts.InExplicitTxn,
-				StmtKind:      "set_side_effect",
+			pinRecoverable = true
+			if opts.InExplicitTxn {
+				marksTxnDirty = true
 			}
+			stmtKind = "set_side_effect"
+			continue
 		}
 		if insp.hasAdvisoryLock {
 			return ClassifyResult{
@@ -588,6 +598,7 @@ func classifySetStmt(s *ast.SetStmt, opts ClassifyOptions) ClassifyResult {
 				PinReason:           PinReasonAdvisoryLock,
 				PinRecoverableAtTxn: false,
 				MayUnpinSession:     insp.hasReleaseLock,
+				EndsTxn:             endsTxn,
 				StmtKind:            "set",
 			}
 		}
@@ -602,10 +613,21 @@ func classifySetStmt(s *ast.SetStmt, opts ClassifyOptions) ClassifyResult {
 			Class:               ShadowClassPinSession,
 			PinReason:           PinReasonUserVarAssign,
 			PinRecoverableAtTxn: true,
-			StmtKind:            "set",
+			MarksTxnDirty:       marksTxnDirty,
+			EndsTxn:             endsTxn,
+			StmtKind:            stmtKind,
 		}
 	}
-	return ClassifyResult{Class: ShadowClassStateSync, StmtKind: "set"}
+	return ClassifyResult{Class: ShadowClassStateSync, EndsTxn: endsTxn, StmtKind: "set"}
+}
+
+func isTruthyAutocommitExpr(expr ast.ExprNode) bool {
+	valExpr, ok := expr.(ast.ValueExpr)
+	if !ok {
+		return false
+	}
+	raw := strings.TrimSpace(strings.ToLower(fmt.Sprint(valExpr.GetValue())))
+	return raw == "1" || raw == "on" || raw == "true"
 }
 
 type astInspector struct {

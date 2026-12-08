@@ -58,6 +58,25 @@ func TestGetBackendAddrs(t *testing.T) {
 					StatusPort: 10080,
 				},
 				"2.2.2.2:4000": {
+					IP:                 "2.2.2.2",
+					StatusPort:         10080,
+					FromReadOnlyPrefix: true,
+				},
+				"3.3.3.3:4000": {
+					IP:         "3.3.3.3",
+					StatusPort: 10080,
+					Labels:     map[string]string{"role": "read-only"},
+				},
+			},
+			expected: []string{"1.1.1.1:10080"},
+		},
+		{
+			backends: map[string]*infosync.TiDBTopologyInfo{
+				"1.1.1.1:4000": {
+					IP:         "1.1.1.1",
+					StatusPort: 10080,
+				},
+				"2.2.2.2:4000": {
 					IP:         "2.2.2.2",
 					StatusPort: 10080,
 				},
