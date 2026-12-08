@@ -952,7 +952,6 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 				}
 			}
 		case "tidb_snapshot":
-			s.txReadTSActive = false
 			if isDefault {
 				s.tidbSnapshot = ""
 				s.snapshotUnknown = false
@@ -964,6 +963,11 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 				continue
 			}
 			val := strings.TrimSpace(rawVal)
+			if val != "" {
+				// Go's setSnapshotTS returns early on empty string (and DEFAULT),
+				// and only clears TxnReadTS when given a non-empty value (including '0').
+				s.txReadTSActive = false
+			}
 			if val == "0" {
 				val = ""
 			}
