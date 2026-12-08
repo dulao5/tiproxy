@@ -176,6 +176,9 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 	// even though TiKV was read at MaxUint64. Treat both MaxUint64 and that zero-TS
 	// autocommit single-table point-equality case as unpinned MaxTS rather than a
 	// non-KV zero-TS query (which would trigger mismatch_plan_kv_under_zero_ts).
+	// Note: this keys on AST shape (IsSingleTablePointEq) rather than Go's physical plan,
+	// so a point-eq folded to TableDual or a memory table compares as unpinned MaxTS
+	// instead of zero-TS; results are still compared and no difference is masked.
 	if effectiveTS == math.MaxUint64 || (effectiveTS == 0 && !meta.InExplicitTxn && !meta.HasSnapshotOrStaleRead && !meta.StaleReadUnknown && meta.IsSingleTablePointEq) {
 		meta.ObservedMaxTS = true
 		return ReadTsResult{

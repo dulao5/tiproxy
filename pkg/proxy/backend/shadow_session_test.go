@@ -1278,4 +1278,21 @@ func TestShadowSessionFollowUpNits(t *testing.T) {
 		s.observeSetStatement("SET SESSION tidb_isolation_read_engines = 'tiflash'")
 		require.Empty(t, s.knownMaxTSTemplates)
 	})
+
+	t.Run("SET tidb_snapshot preserves txReadTSActive on empty/DEFAULT and clears on non-empty", func(t *testing.T) {
+		s := &shadowSession{knownMaxTSTemplates: make(map[string]uint32), txReadTSActive: true}
+		s.observeSetStatement("SET tidb_snapshot = ''")
+		require.True(t, s.txReadTSActive)
+		s.observeSetStatement("SET tidb_snapshot = DEFAULT")
+		require.True(t, s.txReadTSActive)
+
+		s.observeSetStatement("SET tidb_snapshot = '0'")
+		require.False(t, s.txReadTSActive)
+		require.Equal(t, "", s.tidbSnapshot)
+
+		s.txReadTSActive = true
+		s.observeSetStatement("SET tidb_snapshot = '2026-01-01 00:00:00'")
+		require.False(t, s.txReadTSActive)
+		require.Equal(t, "2026-01-01 00:00:00", s.tidbSnapshot)
+	})
 }
