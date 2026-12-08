@@ -198,6 +198,15 @@ func (router *ScoreBasedRouter) updateBackendHealth(healthResults observer.Healt
 
 	// `backends` contain all the backends, not only the updated ones.
 	backends := healthResults.Backends()
+	// Defense-in-depth: read-only backends (role=read-only or /topology/tidb-rs/)
+	// must never enter or remain in the primary read/write routing pool.
+	for backendID, health := range backends {
+		if health != nil && health.IsReadOnly() {
+			router.logger.Warn("ignore read-only backend in primary router",
+				zap.String("backend_id", backendID), zap.String("addr", health.Addr))
+			delete(backends, backendID)
+		}
+	}
 	// If some backends are removed from the list, add them to `backends`.
 	for backendID, backend := range router.backends {
 		if _, ok := backends[backendID]; !ok {

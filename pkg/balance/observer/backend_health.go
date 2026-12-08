@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tiproxy/lib/config"
+	"github.com/pingcap/tiproxy/pkg/manager/infosync"
 )
 
 type BackendHealth struct {
@@ -81,6 +82,13 @@ type BackendInfo struct {
 	Labels      map[string]string
 	IP          string
 	StatusPort  uint
+	ReadOnly    bool
+}
+
+// IsReadOnly reports whether this backend is a read-only node (either marked ReadOnly
+// from discovery prefix or labeled role=read-only).
+func (bi BackendInfo) IsReadOnly() bool {
+	return bi.ReadOnly || infosync.IsReadOnlyLabels(bi.Labels)
 }
 
 func (bi BackendInfo) Equals(other BackendInfo) bool {
@@ -88,6 +96,7 @@ func (bi BackendInfo) Equals(other BackendInfo) bool {
 		bi.ClusterName == other.ClusterName &&
 		bi.IP == other.IP &&
 		bi.StatusPort == other.StatusPort &&
+		bi.ReadOnly == other.ReadOnly &&
 		maps.Equal(bi.Labels, other.Labels)
 }
 

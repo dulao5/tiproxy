@@ -51,9 +51,10 @@ type security struct {
 }
 
 type DefaultHealthCheck struct {
-	cfg     *config.HealthCheck
-	logger  *zap.Logger
-	network BackendNetwork
+	cfg                *config.HealthCheck
+	logger             *zap.Logger
+	network            BackendNetwork
+	requireSigningCert bool
 }
 
 func NewDefaultHealthCheck(httpCli *http.Client, cfg *config.HealthCheck, logger *zap.Logger) *DefaultHealthCheck {
@@ -69,6 +70,16 @@ func NewDefaultHealthCheckWithNetwork(network BackendNetwork, cfg *config.Health
 		cfg:     cfg,
 		logger:  logger,
 	}
+}
+
+// NewShadowHealthCheckWithNetwork creates a health checker for shadow backends.
+// Unlike the primary pool, dynamic shadow backends with a status port must
+// explicitly report a non-empty security.session-token-signing-cert via
+// GET /config before SupportRedirection becomes true (fail-closed).
+func NewShadowHealthCheckWithNetwork(network BackendNetwork, cfg *config.HealthCheck, logger *zap.Logger) *DefaultHealthCheck {
+	dhc := NewDefaultHealthCheckWithNetwork(network, cfg, logger)
+	dhc.requireSigningCert = true
+	return dhc
 }
 
 type defaultBackendNetwork struct {
@@ -92,11 +103,16 @@ func (n *defaultBackendNetwork) DialContext(ctx context.Context, network, addr, 
 }
 
 func (dhc *DefaultHealthCheck) Check(ctx context.Context, info *BackendInfo, lastBh *BackendHealth) *BackendHealth {
+	defaultSupportRedirection := true
+	if dhc.requireSigningCert && info != nil && len(info.IP) > 0 {
+		// Fail closed for dynamic shadow backends until GET /config confirms
+		// security.session-token-signing-cert is configured.
+		defaultSupportRedirection = false
+	}
 	bh := &BackendHealth{
-		BackendInfo: *info,
-		Healthy:     true,
-		// Assume it has the signing cert if reading config fails.
-		SupportRedirection: true,
+		BackendInfo:        *info,
+		Healthy:            true,
+		SupportRedirection: defaultSupportRedirection,
 	}
 	if lastBh != nil {
 		bh.SupportRedirection = lastBh.SupportRedirection
@@ -211,11 +227,19 @@ func (dhc *DefaultHealthCheck) queryConfig(ctx context.Context, info *BackendInf
 	var resp []byte
 	clusterName := info.ClusterName
 	if resp, err = dhc.network.HTTPClient(clusterName).Get(addr, configPathSuffix, b, dhc.cfg.DialTimeout); err != nil {
+		if dhc.requireSigningCert {
+			bh.SupportRedirection = false
+			bh.lastCheckSigningCertTime = time.Time{}
+		}
 		return
 	}
 	var respBody backendHttpConfigRespBody
 	if err = json.Unmarshal(resp, &respBody); err != nil {
 		dhc.logger.Error("unmarshal body in healthy check failed", zap.String("addr", addr), zap.String("resp body", string(resp)), zap.Error(err))
+		if dhc.requireSigningCert {
+			bh.SupportRedirection = false
+			bh.lastCheckSigningCertTime = time.Time{}
+		}
 		return
 	}
 	bh.SupportRedirection = len(respBody.Security.SessionTokenSigningCert) > 0
