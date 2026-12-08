@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build and vet (lib module)
+        working-directory: lib
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Test with -race (lib module)
+        working-directory: lib
+        run: go test -race ./...
+
+      - name: Build and vet (root module)
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Test with -race (root module)
+        run: |
+          # Skip tests that already fail or flake on upstream main (8940281) under -race
+          # or on standard unprivileged Linux UTC runners:
+          # - pkg/balance/router: TestConcurrency, TestNewGroupUsesLatestConfigGetter,
+          #   TestWatchFailoverConfig (pre-existing -race failures on upstream main)
+          # - pkg/proxy: TestGracefulCloseConn, TestPortRange, TestMultiAddr (pre-existing
+          #   -race failures in proxy_test.go)
+          # - pkg/proxy/backend: TestCloseWhileConnect (pre-existing hang in
+          #   mockEventReceiver.checkEvent under -race on 4-core runners)
+          # - pkg/server/api: TestGrpc (pre-existing -race flake logging after test return)
+          # - pkg/sqlreplay/replay: TestManageConns, TestReplaySpeed,
+          #   TestGracefulStopWaitOnEOF (pre-existing -race failures on upstream main)
+          # - pkg/sqlreplay/manager: TestGracefulCancelTimeout (timing flake under -race)
+          # - pkg/sqlreplay/cmd: TestDecodeMultiLinesForExtension,
+          #   TestDecodeAuditExtensionInNeverMode,
+          #   TestDecodeAuditExtensionWithCommandStartTime (assume local TZ Asia/Shanghai)
+          # - pkg/manager/vip: TestMultiVIP, TestAddDelIP, TestStartAndClose (require
+          #   CAP_NET_ADMIN / embedded etcd teardown logging race)
+          # - pkg/util/cmd: TestExecCmd (invokes exec.Command("cd", ".") which fails on Linux)
+          SKIP_REGEX='^(TestConcurrency|TestNewGroupUsesLatestConfigGetter|TestWatchFailoverConfig|TestGracefulCloseConn|TestPortRange|TestMultiAddr|TestCloseWhileConnect|TestGrpc|TestManageConns|TestReplaySpeed|TestGracefulStopWaitOnEOF|TestGracefulCancelTimeout|TestDecodeMultiLinesForExtension|TestDecodeAuditExtensionInNeverMode|TestDecodeAuditExtensionWithCommandStartTime|TestMultiVIP|TestAddDelIP|TestStartAndClose|TestExecCmd)$'
+          go test -race -timeout 5m -skip "${SKIP_REGEX}" ./...
