@@ -21,13 +21,17 @@ const (
 
 // StmtExecMeta holds per-statement execution context passed to ShadowReadTsProvider.
 type StmtExecMeta struct {
-	WarningCount         uint16
-	HasCalcFoundRows     bool
-	InExplicitTxn        bool
-	IsReadCommitted      bool
-	CachedTxnTS          uint64
-	IsSingleTablePointEq bool
-	KnownMaxTSTemplate   bool
+	IsError                bool
+	IsExplain              bool
+	WarningCount           uint16
+	HasCalcFoundRows       bool
+	InExplicitTxn          bool
+	IsReadCommitted        bool
+	IsolationUnknown       bool
+	HasSnapshotOrStaleRead bool
+	CachedTxnTS            uint64
+	IsSingleTablePointEq   bool
+	KnownMaxTSTemplate     bool
 
 	// QueryLastQueryInfo executes `SELECT @@tidb_last_query_info` on the primary
 	// connection and returns the raw JSON string.
@@ -77,6 +81,28 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 		return ReadTsResult{SkipReason: SkipReasonPrimaryConnError}
 	}
 
+	// Never run `SELECT @@tidb_last_query_info` after a MySQL ERR response:
+	// ERR packets carry no warning_count, and a subsequent SELECT would overwrite
+	// Go TiDB's StmtCtx and clear SHOW ERRORS / @@error_count. Compare ERR results
+	// unpinned (tidb-rs checks error code/state/message parity as both_error).
+	if meta.IsError {
+		return ReadTsResult{
+			ReadTS:   math.MaxUint64,
+			Pinned:   false,
+			TsSource: TsSourceLastQueryInfo,
+		}
+	}
+
+	// EXPLAIN (non-ANALYZE) does not execute KV reads and does not update Go's
+	// LastQueryInfo; never query @@tidb_last_query_info or cache a stale TSO from it.
+	if meta.IsExplain {
+		return ReadTsResult{
+			ReadTS:   0,
+			Pinned:   true,
+			TsSource: TsSourceLastQueryInfo,
+		}
+	}
+
 	// Preserve SHOW WARNINGS / SHOW ERRORS when the primary query produced warnings,
 	// and skip SQL_CALC_FOUND_ROWS queries under safe-last-stmt-state.
 	if p.SafeLastStmtState {
@@ -89,8 +115,9 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 	}
 
 	// S3/S4 option (a): for autocommit single-table equality point gets already
-	// confirmed to hit Go's MaxTS path, skip the extra @@tidb_last_query_info RTT.
-	if p.SkipPkUkPointGet && !meta.InExplicitTxn && meta.IsSingleTablePointEq && meta.KnownMaxTSTemplate {
+	// confirmed to hit Go's MaxTS path (and with no active snapshot/staleness var),
+	// skip the extra @@tidb_last_query_info RTT.
+	if p.SkipPkUkPointGet && !meta.InExplicitTxn && !meta.HasSnapshotOrStaleRead && meta.IsSingleTablePointEq && meta.KnownMaxTSTemplate {
 		return ReadTsResult{
 			ReadTS:   math.MaxUint64,
 			Pinned:   false,
@@ -98,9 +125,10 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 		}
 	}
 
-	// Explicit REPEATABLE READ transaction: reuse the cached transaction start_ts
-	// captured on the first shadowed read in this transaction (0 extra RTTs).
-	if meta.InExplicitTxn && !meta.IsReadCommitted && meta.CachedTxnTS > 0 {
+	// Explicit REPEATABLE READ transaction (when isolation is known RR and no
+	// snapshot/staleness override is active): reuse the cached transaction start_ts
+	// captured on the first successful read in this transaction (0 extra RTTs).
+	if meta.InExplicitTxn && !meta.IsReadCommitted && !meta.IsolationUnknown && !meta.HasSnapshotOrStaleRead && meta.CachedTxnTS > 0 {
 		return ReadTsResult{
 			ReadTS:   meta.CachedTxnTS,
 			Pinned:   true,
@@ -127,11 +155,18 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 	}
 
 	// Effective snapshot TS:
+	// - When tidb_snapshot / stale read is active, Go reads at SnapshotTS (start_ts),
+	//   even under READ COMMITTED.
 	// - Non-KV queries (SELECT 1 / TableDual): start_ts == 0, for_update_ts == 0 -> 0.
 	// - Autocommit PK/UK MaxTS point gets: start_ts == MaxUint64, for_update_ts == MaxUint64 -> MaxUint64.
 	// - Explicit RR: start_ts == for_update_ts > 0.
 	// - Explicit RC: for_update_ts advances per statement (>= start_ts).
-	effectiveTS := max(info.StartTS, info.ForUpdateTS)
+	var effectiveTS uint64
+	if meta.HasSnapshotOrStaleRead && info.StartTS > 0 {
+		effectiveTS = info.StartTS
+	} else {
+		effectiveTS = max(info.StartTS, info.ForUpdateTS)
+	}
 
 	if effectiveTS == math.MaxUint64 {
 		meta.ObservedMaxTS = true

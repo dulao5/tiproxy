@@ -6,6 +6,7 @@ package backend
 import (
 	"context"
 	"encoding/binary"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/logger"
 	"github.com/pingcap/tiproxy/pkg/balance/observer"
@@ -97,13 +99,17 @@ type recordedShadowCmd struct {
 // mockShadowServer speaks minimal MySQL handshake (accepting tidb_session_token)
 // and records every command sent by TiProxy's shadowSession worker.
 type mockShadowServer struct {
-	t            *testing.T
-	listener     net.Listener
-	addr         string
-	nextStmtID   atomic.Uint32
-	blockCh      chan struct{}
-	blockActive  atomic.Bool
-	closeOnQuery atomic.Bool
+	t                 *testing.T
+	listener          net.Listener
+	addr              string
+	nextStmtID        atomic.Uint32
+	blockCh           chan struct{}
+	blockActive       atomic.Bool
+	closeOnQuery      atomic.Bool
+	failBindings      atomic.Bool
+	failNonStateSet   atomic.Bool
+	sendEmptyOnShadow atomic.Bool
+	inExecCh          chan struct{}
 
 	mu         sync.Mutex
 	authPlugin string
@@ -210,6 +216,12 @@ func (s *mockShadowServer) handleConn(conn net.Conn, lg *zap.Logger) {
 			return
 		}
 		if s.blockActive.Load() {
+			if s.inExecCh != nil {
+				select {
+				case s.inExecCh <- struct{}{}:
+				default:
+				}
+			}
 			s.mu.Lock()
 			ch := s.blockCh
 			s.mu.Unlock()
@@ -222,6 +234,30 @@ func (s *mockShadowServer) handleConn(conn net.Conn, lg *zap.Logger) {
 		s.mu.Lock()
 		s.cmds = append(s.cmds, recordedShadowCmd{cmd: req[0], payload: cp})
 		s.mu.Unlock()
+
+		if s.sendEmptyOnShadow.Load() && req[0] == shadow.ComShadowExec {
+			if err := pktIO.WritePacket([]byte{}, true); err != nil {
+				return
+			}
+			continue
+		}
+		if req[0] == pnet.ComQuery.Byte() {
+			sql := pnet.ParseQueryPacket(req[1:])
+			if s.failBindings.Load() && strings.Contains(sql, "SET SESSION_STATES") {
+				errPkt := pnet.MakeErrPacket(mysql.NewDefaultError(errCodeNotSupportedYet, "bindings not supported"))
+				if err := pktIO.WritePacket(errPkt, true); err != nil {
+					return
+				}
+				continue
+			}
+			if s.failNonStateSet.Load() && !strings.Contains(sql, "SET SESSION_STATES") && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "SET ") {
+				errPkt := pnet.MakeErrPacket(mysql.NewDefaultError(1193, "unknown system variable"))
+				if err := pktIO.WritePacket(errPkt, true); err != nil {
+					return
+				}
+				continue
+			}
+		}
 
 		switch req[0] {
 		case pnet.ComStmtPrepare.Byte():
@@ -599,4 +635,486 @@ func TestShadowSessionMetadataTracking(t *testing.T) {
 	require.False(t, force)
 	require.Empty(t, s.tidbSnapshot)
 	require.Empty(t, s.tidbReadStaleness)
+}
+
+func TestShadowSessionSetIsolationAndStalenessTracking(t *testing.T) {
+	s := &shadowSession{knownMaxTSTemplates: make(map[string]uint32)}
+
+	// One-shot transaction isolation level.
+	s.observeSetStatement("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	require.True(t, s.oneShotReadCommitted)
+	require.False(t, s.isReadCommitted)
+	require.False(t, s.isolationUnknown)
+
+	// Session transaction isolation level.
+	s.observeSetStatement("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+	require.True(t, s.isReadCommitted)
+	require.False(t, s.isolationUnknown)
+
+	// Negative literal for tidb_read_staleness parses UnaryOperationExpr (-5).
+	s.observeSetStatement("SET @@tidb_read_staleness = -5")
+	require.Equal(t, "-5", s.tidbReadStaleness)
+	require.False(t, s.stalenessUnknown)
+
+	s.observeSetStatement("SET @@tidb_read_staleness = 0")
+	require.Empty(t, s.tidbReadStaleness)
+	require.False(t, s.stalenessUnknown)
+
+	// Non-literal expressions fall back safely to unknown (forces slow path).
+	s.observeSetStatement("SET tidb_snapshot = @ts")
+	require.True(t, s.snapshotUnknown)
+
+	s.observeSetStatement("SET @@transaction_isolation = @iso")
+	require.True(t, s.isolationUnknown)
+
+	s.observeSetStatement("SET @@tidb_read_staleness = @stale")
+	require.True(t, s.stalenessUnknown)
+
+	// Resync metadata clears unknown flags with authoritative session state values.
+	s.applyPrimarySessionStatesMeta(`{"current-db":"db2","sys-vars":{"transaction_isolation":"REPEATABLE-READ","tidb_snapshot":"","tidb_read_staleness":"0"}}`)
+	require.Equal(t, "db2", s.currentDB)
+	require.False(t, s.isReadCommitted)
+	require.False(t, s.isolationUnknown)
+	require.False(t, s.snapshotUnknown)
+	require.False(t, s.stalenessUnknown)
+	require.Empty(t, s.tidbSnapshot)
+	require.Empty(t, s.tidbReadStaleness)
+}
+
+type shadowTestHarness struct {
+	t                 *testing.T
+	shadowSrv         *mockShadowServer
+	cfgGetter         *testConfigGetter
+	shadowMgr         *ShadowManager
+	mgr               *BackendConnManager
+	primaryIO         pnet.PacketIO
+	clientIO          pnet.PacketIO
+	clientAppIO       pnet.PacketIO
+	showStateHits     atomic.Int32
+	lastQueryInfoHits atomic.Int32
+	primaryStateJSON  atomic.Value // string
+	primaryErr8146    atomic.Bool
+	primaryErrGeneric atomic.Bool
+	primaryQueryErr   atomic.Bool
+}
+
+func newShadowTestHarness(t *testing.T, customizeCfg func(*config.Config)) *shadowTestHarness {
+	t.Helper()
+	lg, _ := logger.CreateLoggerForTest(t)
+	shadowSrv := newMockShadowServer(t, 77)
+
+	cfg := config.NewConfig()
+	cfg.Shadow.Enabled = true
+	cfg.Shadow.TsMode = config.ShadowTsModeLastQueryInfo
+	cfg.Shadow.SafeLastStmtState = true
+	cfg.Shadow.SkipPkUkPointGet = true
+	cfg.Shadow.MaxConnQueueLen = 16
+	cfg.Shadow.ExecTimeout = 2 * time.Second
+	cfg.Shadow.TokenVerifyTimeout = 2 * time.Second
+	if customizeCfg != nil {
+		customizeCfg(cfg)
+	}
+
+	cfgGetter := &testConfigGetter{cfg: cfg}
+	pool := newStaticShadowPool(shadowSrv.addr)
+	shadowMgr := NewShadowManager(lg.Named("shadow_mgr"), pool, cfgGetter, nil, nil)
+
+	primaryProxyConn, primaryServerConn := net.Pipe()
+	clientProxyConn, clientAppConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = primaryProxyConn.Close()
+		_ = primaryServerConn.Close()
+		_ = clientProxyConn.Close()
+		_ = clientAppConn.Close()
+	})
+
+	primaryIO := pnet.NewPacketIO(primaryProxyConn, lg.Named("primary_io"), 0)
+	clientIO := pnet.NewPacketIO(clientProxyConn, lg.Named("client_io"), 0)
+	primarySrvIO := pnet.NewPacketIO(primaryServerConn, lg.Named("primary_srv"), 0)
+	clientAppIO := pnet.NewPacketIO(clientAppConn, lg.Named("client_app"), 0)
+
+	h := &shadowTestHarness{
+		t:           t,
+		shadowSrv:   shadowSrv,
+		cfgGetter:   cfgGetter,
+		shadowMgr:   shadowMgr,
+		primaryIO:   primaryIO,
+		clientIO:    clientIO,
+		clientAppIO: clientAppIO,
+	}
+	h.primaryStateJSON.Store(`{"current-db":"test"}`)
+
+	go func() {
+		for {
+			primarySrvIO.ResetSequence()
+			req, err := primarySrvIO.ReadPacket()
+			if err != nil || len(req) == 0 {
+				return
+			}
+			switch req[0] {
+			case pnet.ComQuery.Byte():
+				sql := pnet.ParseQueryPacket(req[1:])
+				switch {
+				case sql == sqlQueryState:
+					h.showStateHits.Add(1)
+					if h.primaryErr8146.Load() {
+						_ = primarySrvIO.WritePacket(pnet.MakeErrPacket(mysql.NewDefaultError(errCodeSessionStateFail, "temporary table exists")), true)
+						continue
+					}
+					if h.primaryErrGeneric.Load() {
+						_ = primarySrvIO.WritePacket(pnet.MakeErrPacket(mysql.NewDefaultError(1105, "internal error")), true)
+						continue
+					}
+					statesJSON := h.primaryStateJSON.Load().(string)
+					token := "test-session-token-123"
+					col1 := pnet.DumpLengthEncodedString(nil, []byte("def"))
+					col1 = pnet.DumpLengthEncodedString(col1, nil)
+					col1 = pnet.DumpLengthEncodedString(col1, nil)
+					col1 = pnet.DumpLengthEncodedString(col1, nil)
+					col1 = pnet.DumpLengthEncodedString(col1, []byte(sessionStatesCol))
+					col1 = pnet.DumpLengthEncodedString(col1, []byte(sessionStatesCol))
+					col1 = append(col1, 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+
+					col2 := pnet.DumpLengthEncodedString(nil, []byte("def"))
+					col2 = pnet.DumpLengthEncodedString(col2, nil)
+					col2 = pnet.DumpLengthEncodedString(col2, nil)
+					col2 = pnet.DumpLengthEncodedString(col2, nil)
+					col2 = pnet.DumpLengthEncodedString(col2, []byte(sessionTokenCol))
+					col2 = pnet.DumpLengthEncodedString(col2, []byte(sessionTokenCol))
+					col2 = append(col2, 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+
+					var row []byte
+					row = pnet.DumpLengthEncodedString(row, []byte(statesJSON))
+					row = pnet.DumpLengthEncodedString(row, []byte(token))
+
+					okEOF := []byte{pnet.EOFHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}
+					_ = primarySrvIO.WritePacket([]byte{2}, false)
+					_ = primarySrvIO.WritePacket(col1, false)
+					_ = primarySrvIO.WritePacket(col2, false)
+					_ = primarySrvIO.WritePacket(row, false)
+					_ = primarySrvIO.WritePacket(okEOF, true)
+
+				case sql == shadow.SQLSelectLastQueryInfo:
+					h.lastQueryInfoHits.Add(1)
+					infoJSON := `{"txn_scope":"global","start_ts":450000000000000555,"for_update_ts":450000000000000555}`
+					col := pnet.DumpLengthEncodedString(nil, []byte("def"))
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = pnet.DumpLengthEncodedString(col, []byte("@@tidb_last_query_info"))
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = append(col, 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+					row := pnet.DumpLengthEncodedString(nil, []byte(infoJSON))
+					okEOF := []byte{pnet.EOFHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}
+					_ = primarySrvIO.WritePacket([]byte{1}, false)
+					_ = primarySrvIO.WritePacket(col, false)
+					_ = primarySrvIO.WritePacket(row, false)
+					_ = primarySrvIO.WritePacket(okEOF, true)
+
+				case strings.HasPrefix(sql, "SELECT") || strings.HasPrefix(sql, "EXPLAIN"):
+					if h.primaryQueryErr.Load() {
+						_ = primarySrvIO.WritePacket(pnet.MakeErrPacket(mysql.NewDefaultError(1146, "Table 'test.missing' doesn't exist")), true)
+						continue
+					}
+					pkts := makePrimaryResultSetPackets("a", "hello", 0)
+					for i, pkt := range pkts {
+						_ = primarySrvIO.WritePacket(pkt, i == len(pkts)-1)
+					}
+
+				default:
+					_ = primarySrvIO.WritePacket(makePrimaryOK(0x0002, 0), true)
+				}
+
+			default:
+				_ = primarySrvIO.WritePacket(makePrimaryOK(0x0002, 0), true)
+			}
+		}
+	}()
+
+	bcCfg := &BCConfig{ShadowMgr: shadowMgr}
+	bcCfg.check()
+	mgr := NewBackendConnManager(lg.Named("mgr"), nil, nil, 1002, bcCfg, nil)
+	mgr.authenticator.user = "root"
+	mgr.authenticator.dbname = "test"
+	mgr.authenticator.capability = pnet.ClientProtocol41 | pnet.ClientSecureConnection | pnet.ClientPluginAuth | pnet.ClientDeprecateEOF | pnet.ClientConnectWithDB
+	mgr.cmdProcessor.capability = mgr.authenticator.capability
+	mgr.clientIO = clientIO
+	mgr.publishBackend(primaryIO, nil)
+	mgr.shadowSess = newShadowSession(context.Background(), shadowMgr, lg.Named("shadow_sess"), 1002)
+	h.mgr = mgr
+	t.Cleanup(func() {
+		mgr.shadowSess.Close()
+	})
+	return h
+}
+
+func (h *shadowTestHarness) runCmd(req []byte, expectPackets int) {
+	h.t.Helper()
+	h.clientIO.ResetSequence()
+	h.clientAppIO.ResetSequence()
+	done := make(chan error, 1)
+	go func() {
+		for range expectPackets {
+			if _, err := h.clientAppIO.ReadPacket(); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	cmd := pnet.Command(req[0])
+	ec := h.mgr.shadowSess.prepareCommand(cmd, req, false, h.mgr.cmdProcessor, h.primaryIO)
+	_, err := h.mgr.cmdProcessor.executeCmd(req, h.clientIO, h.primaryIO, false, false)
+	require.NoError(h.t, <-done)
+	h.mgr.shadowSess.finishCommand(context.Background(), ec, err, 0, 0, h.mgr, h.primaryIO)
+}
+
+func TestShadowSessionResyncBackoffAnd8146Pause(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	h.mgr.shadowSess.nowFunc = func() time.Time { return now }
+
+	// 1. MySQL 8146 pauses resync permanently until an unpinning/reset statement runs.
+	h.primaryErr8146.Store(true)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Equal(t, int32(1), h.showStateHits.Load())
+	require.True(t, h.mgr.shadowSess.resyncPausedBy8146)
+
+	for range 5 {
+		now = now.Add(2 * time.Minute)
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	}
+	require.Equal(t, int32(1), h.showStateHits.Load(), "8146 must not storm SHOW SESSION_STATES")
+
+	// UNLOCK TABLES lifts 8146 pause and allows resync to proceed.
+	h.primaryErr8146.Store(false)
+	h.runCmd(pnet.MakeQueryPacket("UNLOCK TABLES"), 1)
+	require.False(t, h.mgr.shadowSess.resyncPausedBy8146)
+	require.Equal(t, int32(2), h.showStateHits.Load())
+
+	// 2. Generic failure uses exponential backoff (1s -> 2s -> 4s).
+	h.mgr.shadowSess.sessionDirtyNeedsResync = true
+	h.primaryErrGeneric.Store(true)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	require.Equal(t, int32(3), h.showStateHits.Load())
+	require.Equal(t, time.Second, h.mgr.shadowSess.resyncBackoff)
+
+	// Within 1s backoff window: no SHOW SESSION_STATES issued.
+	now = now.Add(500 * time.Millisecond)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	require.Equal(t, int32(3), h.showStateHits.Load())
+
+	// After 1s backoff expires: retry executes and doubles backoff to 2s.
+	now = now.Add(600 * time.Millisecond)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	require.Equal(t, int32(4), h.showStateHits.Load())
+	require.Equal(t, 2*time.Second, h.mgr.shadowSess.resyncBackoff)
+
+	// 3. Shadow bindings 1235 error pauses resync until COM_RESET_CONNECTION.
+	h.primaryErrGeneric.Store(false)
+	h.shadowSrv.failBindings.Store(true)
+	now = now.Add(3 * time.Second)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 3"), 4)
+	require.Eventually(t, func() bool {
+		return h.mgr.shadowSess.workerBlockedBindings.Load()
+	}, 2*time.Second, 10*time.Millisecond)
+
+	hitsBeforeBindings := h.showStateHits.Load()
+	for range 5 {
+		now = now.Add(2 * time.Minute)
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 3"), 4)
+	}
+	require.True(t, h.mgr.shadowSess.resyncPausedByBindings)
+	require.Equal(t, hitsBeforeBindings, h.showStateHits.Load(), "bindings 1235 must pause SHOW SESSION_STATES")
+
+	// COM_RESET_CONNECTION clears bindings pause and triggers clean resync.
+	h.shadowSrv.failBindings.Store(false)
+	h.runCmd([]byte{pnet.ComResetConnection.Byte()}, 1)
+	require.False(t, h.mgr.shadowSess.resyncPausedByBindings)
+	require.Equal(t, hitsBeforeBindings+1, h.showStateHits.Load())
+}
+
+func TestShadowSessionDisableEnableResync(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+
+	// Attach while enabled.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		cmds := h.shadowSrv.recorded()
+		return len(cmds) >= 2 && cmds[len(cmds)-1].cmd == shadow.ComShadowExec
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Disable shadow and mutate primary DB while disabled.
+	h.cfgGetter.mu.Lock()
+	h.cfgGetter.cfg.Shadow.Enabled = false
+	h.cfgGetter.mu.Unlock()
+	h.primaryStateJSON.Store(`{"current-db":"db2"}`)
+	h.runCmd(pnet.MakeQueryPacket("USE db2"), 1)
+	require.False(t, h.mgr.shadowSess.attached)
+	require.True(t, h.mgr.shadowSess.seenDisabled)
+
+	// Re-enable shadow: first command triggers fresh SHOW SESSION_STATES -> COM_RESET_CONNECTION + SET SESSION_STATES.
+	h.cfgGetter.mu.Lock()
+	h.cfgGetter.cfg.Shadow.Enabled = true
+	h.cfgGetter.mu.Unlock()
+	cmdsBefore := len(h.shadowSrv.recorded())
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	require.Equal(t, "db2", h.mgr.shadowSess.currentDB)
+
+	// Subsequent command compares cleanly against refreshed db2 session.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 3"), 4)
+	require.Eventually(t, func() bool {
+		cmds := h.shadowSrv.recorded()[cmdsBefore:]
+		return len(cmds) >= 3 && cmds[len(cmds)-1].cmd == shadow.ComShadowExec
+	}, 2*time.Second, 10*time.Millisecond)
+	newCmds := h.shadowSrv.recorded()[cmdsBefore:]
+	require.Equal(t, pnet.ComResetConnection.Byte(), newCmds[0].cmd)
+	require.Contains(t, string(newCmds[1].payload[1:]), `"current-db":"db2"`)
+	require.Equal(t, shadow.ComShadowExec, newCmds[2].cmd)
+}
+
+func TestShadowSessionResyncNoDoubleStateSync(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+
+	// Initial attach.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Force resync pending, then execute a state-sync SET statement.
+	h.mgr.shadowSess.sessionDirtyNeedsResync = true
+	cmdsBefore := len(h.shadowSrv.recorded())
+	h.runCmd(pnet.MakeQueryPacket("SET @a = @a + 1"), 1)
+
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= cmdsBefore+2
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+
+	// Shadow must see ONLY COM_RESET_CONNECTION + SET SESSION_STATES, NOT a second SET @a = @a + 1.
+	cmds := h.shadowSrv.recorded()[cmdsBefore:]
+	require.Len(t, cmds, 2)
+	require.Equal(t, pnet.ComResetConnection.Byte(), cmds[0].cmd)
+	require.Contains(t, string(cmds[1].payload[1:]), "SET SESSION_STATES")
+}
+
+func TestShadowSessionWorkerDirtyDropsQueuedCompares(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+
+	// Initial attach.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Pause shadow, fail the next SET on shadow, and queue SET + SELECT back-to-back.
+	h.shadowSrv.failNonStateSet.Store(true)
+	h.shadowSrv.pause()
+	cmdsBefore := len(h.shadowSrv.recorded())
+	h.runCmd(pnet.MakeQueryPacket("SET @x = 1"), 1)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+
+	h.shadowSrv.resume()
+	require.Eventually(t, func() bool {
+		return len(h.mgr.shadowSess.taskCh) == 0 && h.mgr.shadowSess.connQueueBytes.Load() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+
+	// Only the failed SET should have reached shadow; the queued SELECT must be dropped as sync_failed.
+	cmds := h.shadowSrv.recorded()[cmdsBefore:]
+	require.Len(t, cmds, 1)
+	require.Equal(t, pnet.ComQuery.Byte(), cmds[0].cmd)
+	require.GreaterOrEqual(t, h.shadowMgr.Stats().Snapshot().DroppedOther, uint64(2))
+}
+
+func TestShadowSessionErrAndExplainSkipLastQueryInfo(t *testing.T) {
+	h := newShadowTestHarness(t, func(cfg *config.Config) {
+		cfg.Shadow.IncludeExplain = true
+	})
+
+	// Initial attach.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// 1. Primary ERR skips @@tidb_last_query_info (preserving SHOW ERRORS) and clears cachedTxnTS,
+	// while still sending COM_SHADOW_EXEC with ResultKindERR and unpinned MaxUint64.
+	h.mgr.shadowSess.cachedTxnTS = 450000000000000123
+	hitsBefore := h.lastQueryInfoHits.Load()
+	cmdsBefore := len(h.shadowSrv.recorded())
+	h.primaryQueryErr.Store(true)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM missing_tbl"), 1)
+	h.primaryQueryErr.Store(false)
+
+	require.Equal(t, hitsBefore, h.lastQueryInfoHits.Load(), "ERR must not query @@tidb_last_query_info")
+	require.Equal(t, uint64(0), h.mgr.shadowSess.cachedTxnTS, "ERR must clear cachedTxnTS")
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) > cmdsBefore
+	}, 2*time.Second, 10*time.Millisecond)
+	errExec := h.shadowSrv.recorded()[len(h.shadowSrv.recorded())-1].payload
+	require.Equal(t, shadow.ComShadowExec, errExec[0])
+	hdr := errExec[1 : 1+shadow.ShadowEnvelopeHeaderLen]
+	require.Equal(t, uint8(0), hdr[1]&shadow.FlagTsPinned)
+	require.Equal(t, uint64(math.MaxUint64), binary.LittleEndian.Uint64(hdr[2:10]))
+	require.Equal(t, shadow.ResultKindERR, hdr[10])
+
+	// 2. EXPLAIN skips @@tidb_last_query_info and sends read_ts=0, pinned (non-KV).
+	hitsBefore = h.lastQueryInfoHits.Load()
+	cmdsBefore = len(h.shadowSrv.recorded())
+	h.runCmd(pnet.MakeQueryPacket("EXPLAIN SELECT a FROM t WHERE k = 1"), 4)
+	require.Equal(t, hitsBefore, h.lastQueryInfoHits.Load(), "EXPLAIN must not query @@tidb_last_query_info")
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) > cmdsBefore
+	}, 2*time.Second, 10*time.Millisecond)
+	expExec := h.shadowSrv.recorded()[len(h.shadowSrv.recorded())-1].payload
+	require.Equal(t, shadow.ComShadowExec, expExec[0])
+	hdr = expExec[1 : 1+shadow.ShadowEnvelopeHeaderLen]
+	require.Equal(t, shadow.FlagTsPinned, hdr[1]&shadow.FlagTsPinned)
+	require.Equal(t, uint64(0), binary.LittleEndian.Uint64(hdr[2:10]))
+}
+
+func TestShadowSessionCloseNonBlockingOnHungShadow(t *testing.T) {
+	h := newShadowTestHarness(t, func(cfg *config.Config) {
+		cfg.Shadow.ExecTimeout = 10 * time.Second
+	})
+	h.shadowSrv.inExecCh = make(chan struct{}, 4)
+
+	// Attach first.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Hang the shadow server mid-COM_SHADOW_EXEC and verify Close() returns quickly.
+	h.shadowSrv.pause()
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	select {
+	case <-h.shadowSrv.inExecCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shadow server did not receive hung COM_SHADOW_EXEC")
+	}
+
+	start := time.Now()
+	h.mgr.shadowSess.Close()
+	require.Less(t, time.Since(start), time.Second, "Close() must interrupt hung shadow I/O immediately")
+}
+
+func TestShadowSessionEmptyReplyNoByteLeak(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+
+	// Initial attach.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Shadow returns an empty 0-byte reply payload: must not panic and must release queue bytes.
+	h.shadowSrv.sendEmptyOnShadow.Store(true)
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	require.Eventually(t, func() bool {
+		return h.mgr.shadowSess.connQueueBytes.Load() == 0 && h.shadowMgr.globalQueueBytes.Load() == 0 &&
+			h.shadowMgr.Stats().Snapshot().DroppedOther >= 1
+	}, 2*time.Second, 10*time.Millisecond)
 }

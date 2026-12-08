@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash"
+	"math"
 
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
 )
@@ -176,6 +177,12 @@ func (t *StreamDigestTap) FeedLogicalPacket(payload []byte) {
 		t.malformed = true
 		return
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.malformed = true
+			t.complete = false
+		}
+	}()
 
 	switch t.phase {
 	case tapPhaseInit:
@@ -211,8 +218,8 @@ func (t *StreamDigestTap) feedInit(payload []byte) {
 		t.malformed = true
 
 	default:
-		colCount, isNull, n := pnet.ParseLengthEncodedInt(payload)
-		if isNull || n != len(payload) {
+		colCount, isNull, n, ok := parseLenEncIntSafe(payload)
+		if !ok || isNull || n != len(payload) || colCount > math.MaxUint32 {
 			t.malformed = true
 			return
 		}
@@ -386,6 +393,37 @@ func (t *StreamDigestTap) Digest() WireDigest {
 	return t.digest
 }
 
+// parseLenEncIntSafe decodes a MySQL length-encoded integer with strict bounds checking
+// so truncated/malformed backend packets never panic on the forwarding hot path.
+func parseLenEncIntSafe(b []byte) (num uint64, isNull bool, n int, ok bool) {
+	if len(b) == 0 {
+		return 0, false, 0, false
+	}
+	switch b[0] {
+	case 0xfb:
+		return 0, true, 1, true
+	case 0xfc:
+		if len(b) < 3 {
+			return 0, false, 0, false
+		}
+		return uint64(binary.LittleEndian.Uint16(b[1:3])), false, 3, true
+	case 0xfd:
+		if len(b) < 4 {
+			return 0, false, 0, false
+		}
+		return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16, false, 4, true
+	case 0xfe:
+		if len(b) < 9 {
+			return 0, false, 0, false
+		}
+		return binary.LittleEndian.Uint64(b[1:9]), false, 9, true
+	case 0xff:
+		return 0, false, 0, false
+	default:
+		return uint64(b[0]), false, 1, true
+	}
+}
+
 // parseOKMetadata parses affected_rows, status_flags, and warning_count from a MySQL OK (0x00)
 // or DeprecateEOF OK-EOF (0xfe) packet.
 func parseOKMetadata(pkt []byte) (affectedRows uint64, status uint16, warnings uint16, ok bool) {
@@ -393,12 +431,18 @@ func parseOKMetadata(pkt []byte) (affectedRows uint64, status uint16, warnings u
 		return 0, 0, 0, false
 	}
 	pos := 1
-	affected, _, n := pnet.ParseLengthEncodedInt(pkt[pos:])
+	affected, isNull, n, valid := parseLenEncIntSafe(pkt[pos:])
+	if !valid || isNull {
+		return 0, 0, 0, false
+	}
 	pos += n
 	if pos >= len(pkt) {
 		return 0, 0, 0, false
 	}
-	_, _, n = pnet.ParseLengthEncodedInt(pkt[pos:])
+	_, isNull, n, valid = parseLenEncIntSafe(pkt[pos:])
+	if !valid || isNull {
+		return 0, 0, 0, false
+	}
 	pos += n
 	if pos+4 > len(pkt) {
 		return 0, 0, 0, false
@@ -447,6 +491,15 @@ func (f *PhysicalFrameTap) FeedLogical(payload []byte) {
 // It always returns len(p), nil so it can never fail or interrupt the primary client stream.
 func (f *PhysicalFrameTap) Write(p []byte) (int, error) {
 	total := len(p)
+	if f.tap == nil || f.tap.Malformed() || f.tap.Complete() {
+		return total, nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			f.tap.malformed = true
+			f.tap.complete = false
+		}
+	}()
 	for len(p) > 0 {
 		if !f.inPayload {
 			need := 4 - f.hdrFilled

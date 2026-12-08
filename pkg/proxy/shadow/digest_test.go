@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"math/rand/v2"
 	"testing"
 
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
@@ -268,4 +269,50 @@ func TestDigestGoldenVectors(t *testing.T) {
 	require.Equal(t, uint16(1146), ed.ErrCode)
 	require.Equal(t, [5]byte{'4', '2', 'S', '0', '2'}, ed.SQLState)
 	require.Equal(t, "21f60b6a07f8c95d30bf7df6b56dc5814c40a8c906c9a8776103d54fb52fb123", hex.EncodeToString(ed.ErrMsgDigest[:]))
+}
+
+func TestStreamDigestTapMalformedNoPanic(t *testing.T) {
+	// Explicit truncated length-encoded integer cases that would previously panic on slice bounds.
+	malformedPayloads := [][]byte{
+		{},
+		{0xfc},
+		{0xfc, 0x01},
+		{0xfd, 0x01, 0x02},
+		{0xfe, 0x01, 0x02, 0x03},
+		{0x00, 0xfc, 0x01, 0x00, 0x00, 0x00, 0x00},
+		{0x00, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05},
+		{0x00, 0x00, 0xfe, 0x01, 0x02, 0x03, 0x04},
+		{0xfe, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05},
+		{0xff},
+		{0xff, 0x01},
+	}
+	for _, p := range malformedPayloads {
+		for _, depEOF := range []bool{false, true} {
+			require.NotPanics(t, func() {
+				tap := NewStreamDigestTap(ProtoModeText, depEOF)
+				tap.FeedLogicalPacket(p)
+				require.False(t, tap.Complete())
+			})
+		}
+	}
+
+	// Randomized malformed logical and physical streams must never panic.
+	rng := rand.New(rand.NewPCG(42, 99))
+	for range 5000 {
+		depEOF := rng.IntN(2) == 1
+		tap := NewStreamDigestTap(ProtoModeText, depEOF)
+		phys := NewPhysicalFrameTap(NewStreamDigestTap(ProtoModeText, depEOF))
+		nPkts := 1 + rng.IntN(6)
+		require.NotPanics(t, func() {
+			for range nPkts {
+				n := rng.IntN(32)
+				buf := make([]byte, n)
+				for i := range buf {
+					buf[i] = byte(rng.Uint32())
+				}
+				tap.FeedLogicalPacket(buf)
+				_, _ = phys.Write(buf)
+			}
+		})
+	}
 }

@@ -143,4 +143,77 @@ func TestLastQueryInfoTsProvider(t *testing.T) {
 		require.False(t, res.Pinned)
 		require.Equal(t, TsSourceUnpinnedFresh, res.TsSource)
 	})
+
+	t.Run("primary ERR skips @@tidb_last_query_info to preserve SHOW ERRORS", func(t *testing.T) {
+		called := false
+		meta := &StmtExecMeta{
+			IsError: true,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				called = true
+				return `{"start_ts":450000000000000100,"for_update_ts":450000000000000100}`, nil
+			},
+		}
+		res := p.AfterPrimaryExec(ctx, meta, 0)
+		require.False(t, called)
+		require.Empty(t, res.SkipReason)
+		require.Equal(t, uint64(math.MaxUint64), res.ReadTS)
+		require.False(t, res.Pinned)
+		require.Equal(t, TsSourceLastQueryInfo, res.TsSource)
+	})
+
+	t.Run("EXPLAIN skips @@tidb_last_query_info and does not inherit stale start_ts", func(t *testing.T) {
+		called := false
+		meta := &StmtExecMeta{
+			IsExplain: true,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				called = true
+				return `{"start_ts":450000000000000100,"for_update_ts":450000000000000100}`, nil
+			},
+		}
+		res := p.AfterPrimaryExec(ctx, meta, 0)
+		require.False(t, called)
+		require.Empty(t, res.SkipReason)
+		require.Equal(t, uint64(0), res.ReadTS)
+		require.True(t, res.Pinned)
+		require.Equal(t, TsSourceLastQueryInfo, res.TsSource)
+	})
+
+	t.Run("unknown isolation bypasses CachedTxnTS shortcut safely", func(t *testing.T) {
+		called := false
+		meta := &StmtExecMeta{
+			InExplicitTxn:    true,
+			IsolationUnknown: true,
+			CachedTxnTS:      450000000000000100,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				called = true
+				return `{"start_ts":450000000000000100,"for_update_ts":450000000000000999}`, nil
+			},
+		}
+		res := p.AfterPrimaryExec(ctx, meta, 0)
+		require.True(t, called)
+		require.Empty(t, res.SkipReason)
+		require.Equal(t, uint64(450000000000000999), res.ReadTS)
+		require.True(t, res.Pinned)
+	})
+
+	t.Run("stale read or tidb_snapshot bypasses CachedTxnTS and MaxTS shortcut", func(t *testing.T) {
+		called := false
+		meta := &StmtExecMeta{
+			InExplicitTxn:          true,
+			IsReadCommitted:        true,
+			HasSnapshotOrStaleRead: true,
+			CachedTxnTS:            450000000000000999,
+			IsSingleTablePointEq:   true,
+			KnownMaxTSTemplate:     true,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				called = true
+				return `{"start_ts":450000000000000111,"for_update_ts":450000000000000888}`, nil
+			},
+		}
+		res := p.AfterPrimaryExec(ctx, meta, 0)
+		require.True(t, called)
+		require.Empty(t, res.SkipReason)
+		require.Equal(t, uint64(450000000000000111), res.ReadTS)
+		require.True(t, res.Pinned)
+	})
 }
