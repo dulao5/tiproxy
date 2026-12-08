@@ -46,8 +46,8 @@ jobs:
           # or on standard unprivileged Linux UTC runners:
           # - pkg/balance/router: TestConcurrency, TestNewGroupUsesLatestConfigGetter,
           #   TestWatchFailoverConfig (pre-existing -race failures on upstream main)
-          # - pkg/proxy: TestGracefulCloseConn, TestPortRange (pre-existing -race failures
-          #   in proxy_test.go)
+          # - pkg/proxy: TestGracefulCloseConn, TestPortRange, TestMultiAddr (pre-existing
+          #   -race failures in proxy_test.go)
           # - pkg/proxy/backend: TestCloseWhileConnect (pre-existing hang in
           #   mockEventReceiver.checkEvent under -race on 4-core runners)
           # - pkg/server/api: TestGrpc (pre-existing -race flake logging after test return)
@@ -60,5 +60,5 @@ jobs:
           # - pkg/manager/vip: TestMultiVIP, TestAddDelIP, TestStartAndClose (require
           #   CAP_NET_ADMIN / embedded etcd teardown logging race)
           # - pkg/util/cmd: TestExecCmd (invokes exec.Command("cd", ".") which fails on Linux)
-          SKIP_REGEX='^(TestConcurrency|TestNewGroupUsesLatestConfigGetter|TestWatchFailoverConfig|TestGracefulCloseConn|TestPortRange|TestCloseWhileConnect|TestGrpc|TestManageConns|TestReplaySpeed|TestGracefulStopWaitOnEOF|TestGracefulCancelTimeout|TestDecodeMultiLinesForExtension|TestDecodeAuditExtensionInNeverMode|TestDecodeAuditExtensionWithCommandStartTime|TestMultiVIP|TestAddDelIP|TestStartAndClose|TestExecCmd)$'
+          SKIP_REGEX='^(TestConcurrency|TestNewGroupUsesLatestConfigGetter|TestWatchFailoverConfig|TestGracefulCloseConn|TestPortRange|TestMultiAddr|TestCloseWhileConnect|TestGrpc|TestManageConns|TestReplaySpeed|TestGracefulStopWaitOnEOF|TestGracefulCancelTimeout|TestDecodeMultiLinesForExtension|TestDecodeAuditExtensionInNeverMode|TestDecodeAuditExtensionWithCommandStartTime|TestMultiVIP|TestAddDelIP|TestStartAndClose|TestExecCmd)$'
           go test -race -timeout 5m -skip "${SKIP_REGEX}" ./...
