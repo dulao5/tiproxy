@@ -15,6 +15,7 @@ import (
 )
 
 var _ BackendFetcher = (*PDFetcher)(nil)
+var _ BackendFetcher = (*ShadowFetcher)(nil)
 var _ BackendFetcher = (*StaticFetcher)(nil)
 var _ BackendFetcher = (*FallbackFetcher)(nil)
 
@@ -50,6 +51,14 @@ func (pf *PDFetcher) GetBackendList(ctx context.Context) (map[string]*BackendInf
 	backends := pf.fetchBackendList(ctx)
 	infos := make(map[string]*BackendInfo, len(backends))
 	for key, backend := range backends {
+		// Unconditionally exclude read-only backends (e.g. role=read-only or
+		// /topology/tidb-rs/) from the primary read/write routing pool regardless
+		// of balance.label-name configuration.
+		if backend.IsReadOnly() {
+			pf.logger.Debug("skip read-only backend in primary pool",
+				zap.String("backend_id", key), zap.String("addr", backend.Addr))
+			continue
+		}
 		infos[key] = &BackendInfo{
 			Addr:        backend.Addr,
 			ClusterName: backend.ClusterName,
@@ -57,6 +66,81 @@ func (pf *PDFetcher) GetBackendList(ctx context.Context) (map[string]*BackendInf
 			IP:          backend.IP,
 			StatusPort:  backend.StatusPort,
 		}
+	}
+	return infos, nil
+}
+
+// ShadowFetcher collects read-only backends for shadow-read execution from both
+// dynamic PD topology (role=read-only or /topology/tidb-rs/) and optional static
+// [shadow].backends configuration.
+type ShadowFetcher struct {
+	tpFetcher TopologyFetcher
+	cfgGetter config.ConfigGetter
+	logger    *zap.Logger
+}
+
+func NewShadowFetcher(tpFetcher TopologyFetcher, cfgGetter config.ConfigGetter, logger *zap.Logger) *ShadowFetcher {
+	return &ShadowFetcher{
+		tpFetcher: tpFetcher,
+		cfgGetter: cfgGetter,
+		logger:    logger,
+	}
+}
+
+func (sf *ShadowFetcher) GetBackendList(ctx context.Context) (map[string]*BackendInfo, error) {
+	if sf.cfgGetter == nil {
+		return map[string]*BackendInfo{}, nil
+	}
+	cfg := sf.cfgGetter.GetConfig()
+	if cfg == nil || !cfg.Shadow.Enabled {
+		return map[string]*BackendInfo{}, nil
+	}
+
+	infos := make(map[string]*BackendInfo)
+	seenAddrs := make(map[string]struct{})
+	var dynamicErr error
+
+	if sf.tpFetcher != nil && sf.tpFetcher.HasBackendClusters() {
+		backends, err := sf.tpFetcher.GetTiDBTopology(ctx)
+		if err != nil {
+			dynamicErr = err
+			if ctx.Err() == nil && sf.logger != nil {
+				sf.logger.Warn("fetch shadow backend topology failed", zap.Error(err))
+			}
+		} else {
+			for key, backend := range backends {
+				if !backend.IsReadOnly() {
+					continue
+				}
+				infos[key] = &BackendInfo{
+					Addr:        backend.Addr,
+					ClusterName: backend.ClusterName,
+					Labels:      backend.Labels,
+					IP:          backend.IP,
+					StatusPort:  backend.StatusPort,
+					ReadOnly:    true,
+				}
+				seenAddrs[backend.Addr] = struct{}{}
+			}
+		}
+	}
+
+	for _, addr := range cfg.Shadow.Backends {
+		if addr == "" {
+			continue
+		}
+		if _, exists := seenAddrs[addr]; exists {
+			continue
+		}
+		infos[addr] = &BackendInfo{
+			Addr:     addr,
+			ReadOnly: true,
+		}
+		seenAddrs[addr] = struct{}{}
+	}
+
+	if len(infos) == 0 && dynamicErr != nil {
+		return nil, dynamicErr
 	}
 	return infos, nil
 }

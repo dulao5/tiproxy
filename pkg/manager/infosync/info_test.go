@@ -314,6 +314,96 @@ func TestEtcdServerDown4Fetch(t *testing.T) {
 	wg.Wait()
 }
 
+func TestGetTiDBTopologyReadOnlyAndPrefix(t *testing.T) {
+	ts := newEtcdTestSuite(t)
+	t.Cleanup(ts.close)
+
+	putEntry := func(prefix, addr, keyspace string, info *TiDBTopologyInfo, withTTL bool) {
+		data, err := json.Marshal(info)
+		require.NoError(t, err)
+		infoPath := path.Join(prefix, addr, infoSuffix)
+		ttlPath := path.Join(prefix, addr, ttlSuffix)
+		if keyspace != "" {
+			infoPath = path.Join(tidbKeyspaceTopologyInformationPath, keyspace, infoPath)
+			ttlPath = path.Join(tidbKeyspaceTopologyInformationPath, keyspace, ttlPath)
+		}
+		_, err = ts.kv.Put(context.Background(), infoPath, string(data))
+		require.NoError(t, err)
+		if withTTL {
+			_, err = ts.kv.Put(context.Background(), ttlPath, "123456789")
+			require.NoError(t, err)
+		}
+	}
+
+	// 1. Primary Go TiDB under /topology/tidb/
+	putEntry(tidbTopologyInformationPath, "10.0.0.1:4000", "", &TiDBTopologyInfo{
+		IP:         "10.0.0.1",
+		StatusPort: 10080,
+		Labels:     map[string]string{"zone": "az1"},
+	}, true)
+
+	// 2. tidb-rs under /topology/tidb/ with role=read-only (default topology registration)
+	putEntry(tidbTopologyInformationPath, "10.0.0.2:4000", "", &TiDBTopologyInfo{
+		IP:         "10.0.0.2",
+		StatusPort: 10080,
+		Labels:     map[string]string{"role": "read-only", "zone": "az1"},
+	}, true)
+
+	// 3. tidb-rs under /topology/tidb-rs/ without role label
+	putEntry(tidbRSTopologyInformationPath, "10.0.0.3:4000", "", &TiDBTopologyInfo{
+		IP:         "10.0.0.3",
+		StatusPort: 10080,
+	}, true)
+
+	// 4. tidb-rs under /keyspaces/tidb/ks1/topology/tidb-rs/
+	putEntry(tidbRSTopologyInformationPath, "10.0.0.4:4000", "ks1", &TiDBTopologyInfo{
+		IP:         "10.0.0.4",
+		StatusPort: 10080,
+	}, true)
+
+	// 5. Stale /topology/tidb-rs/ entry missing TTL must be omitted
+	putEntry(tidbRSTopologyInformationPath, "10.0.0.5:4000", "", &TiDBTopologyInfo{
+		IP:         "10.0.0.5",
+		StatusPort: 10080,
+	}, false)
+
+	// 6. Dual-registered address fails closed to read-only
+	putEntry(tidbTopologyInformationPath, "10.0.0.6:4000", "", &TiDBTopologyInfo{
+		IP:         "10.0.0.6",
+		StatusPort: 10080,
+	}, true)
+	putEntry(tidbRSTopologyInformationPath, "10.0.0.6:4000", "", &TiDBTopologyInfo{
+		IP:         "10.0.0.6",
+		StatusPort: 10080,
+	}, true)
+
+	infos, err := ts.is.GetTiDBTopology(context.Background())
+	require.NoError(t, err)
+	require.Len(t, infos, 5)
+
+	require.Contains(t, infos, "10.0.0.1:4000")
+	require.False(t, infos["10.0.0.1:4000"].IsReadOnly())
+	require.False(t, infos["10.0.0.1:4000"].FromReadOnlyPrefix)
+
+	require.Contains(t, infos, "10.0.0.2:4000")
+	require.True(t, infos["10.0.0.2:4000"].IsReadOnly())
+	require.False(t, infos["10.0.0.2:4000"].FromReadOnlyPrefix)
+
+	require.Contains(t, infos, "10.0.0.3:4000")
+	require.True(t, infos["10.0.0.3:4000"].IsReadOnly())
+	require.True(t, infos["10.0.0.3:4000"].FromReadOnlyPrefix)
+
+	require.Contains(t, infos, "10.0.0.4:4000")
+	require.Equal(t, "ks1", infos["10.0.0.4:4000"].Keyspace)
+	require.True(t, infos["10.0.0.4:4000"].IsReadOnly())
+	require.True(t, infos["10.0.0.4:4000"].FromReadOnlyPrefix)
+
+	require.NotContains(t, infos, "10.0.0.5:4000")
+
+	require.Contains(t, infos, "10.0.0.6:4000")
+	require.True(t, infos["10.0.0.6:4000"].IsReadOnly())
+}
+
 type etcdTestSuite struct {
 	t      *testing.T
 	lg     *zap.Logger

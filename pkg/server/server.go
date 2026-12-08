@@ -11,6 +11,7 @@ import (
 
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/errors"
+	"github.com/pingcap/tiproxy/pkg/balance/observer"
 	"github.com/pingcap/tiproxy/pkg/manager/backendcluster"
 	"github.com/pingcap/tiproxy/pkg/manager/cert"
 	mgrcfg "github.com/pingcap/tiproxy/pkg/manager/config"
@@ -49,6 +50,8 @@ type Server struct {
 	meter            *meter.Meter
 	memManager       *memory.MemManager
 	healthMgr        *health.Manager
+	shadowObserver   observer.BackendObserver
+	shadowPool       *observer.ShadowPool
 	// HTTP client
 	httpCli *http.Client
 	// HTTP server
@@ -164,6 +167,17 @@ func NewServer(ctx context.Context, sctx *sctx.Context) (srv *Server, err error)
 		}
 	}
 
+	// setup shadow backend observer & pool (read-only backends only)
+	{
+		shadowHCCfg := config.NewDefaultHealthCheckConfig()
+		shadowFetcher := observer.NewShadowFetcher(srv.clusterManager, srv.configManager, lg.Named("shadow_fetcher"))
+		shadowHC := observer.NewShadowHealthCheckWithNetwork(srv.clusterManager.NetworkRouter(), shadowHCCfg, lg.Named("shadow_hc"))
+		srv.shadowObserver = observer.NewDefaultBackendObserver(lg.Named("shadow_observer"), shadowHCCfg, shadowFetcher, shadowHC, srv.configManager)
+		srv.shadowPool = observer.NewShadowPool(lg.Named("shadow_pool"))
+		srv.shadowPool.Init(ctx, srv.shadowObserver, srv.configManager, srv.configManager.WatchConfig())
+		srv.shadowObserver.Start(ctx)
+	}
+
 	var hsHandler backend.HandshakeHandler
 	if handler != nil {
 		hsHandler = handler
@@ -248,6 +262,10 @@ func printInfo(lg *zap.Logger, cfg *config.Config) {
 	lg.Info("current config", zap.Any("cfg", cfg.Redacted()))
 }
 
+func (s *Server) ShadowPool() observer.ShadowBackendPool {
+	return s.shadowPool
+}
+
 func (s *Server) preClose() {
 	// Resign the VIP owner before closing the SQL server so that clients connect to other nodes.
 	if s.vipManager != nil && !reflect.ValueOf(s.vipManager).IsNil() {
@@ -285,6 +303,12 @@ func (s *Server) Close() error {
 	}
 	if s.namespaceManager != nil {
 		errs = append(errs, s.namespaceManager.Close())
+	}
+	if s.shadowPool != nil {
+		s.shadowPool.Close()
+	}
+	if s.shadowObserver != nil {
+		s.shadowObserver.Close()
 	}
 	if s.memManager != nil {
 		s.memManager.Close()

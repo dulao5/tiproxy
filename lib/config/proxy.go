@@ -33,6 +33,7 @@ type Config struct {
 	Security            Security              `yaml:"security,omitempty" toml:"security,omitempty" json:"security,omitempty"`
 	Log                 Log                   `yaml:"log" toml:"log" json:"log"`
 	Balance             Balance               `yaml:"balance,omitempty" toml:"balance,omitempty" json:"balance,omitempty"`
+	Shadow              ShadowConfig          `yaml:"shadow,omitempty" toml:"shadow,omitempty" json:"shadow,omitempty"`
 	Labels              map[string]string     `yaml:"labels,omitempty" toml:"labels,omitempty" json:"labels,omitempty" reloadable:"true"`
 	HA                  HA                    `yaml:"ha,omitempty" toml:"ha,omitempty" json:"ha,omitempty"`
 	Metering            config.MeteringConfig `yaml:"metering,omitempty" toml:"metering,omitempty" json:"metering,omitempty" reloadable:"false"`
@@ -172,6 +173,7 @@ func NewConfig() *Config {
 	cfg.Security.ClusterTLS.MinTLSVersion = "1.2"
 
 	cfg.Balance = DefaultBalance()
+	cfg.Shadow = DefaultShadow()
 
 	// Match the common VRRP-style default of sending a small burst immediately
 	// after takeover, then keep refreshing for a short period. The refresh helps
@@ -191,6 +193,7 @@ func (cfg *Config) Clone() *Config {
 	newCfg.Proxy.PublicEndpoints = slices.Clone(cfg.Proxy.PublicEndpoints)
 	newCfg.Proxy.BackendClusters = slices.Clone(cfg.Proxy.BackendClusters)
 	newCfg.Proxy.FailBackendList = slices.Clone(cfg.Proxy.FailBackendList)
+	newCfg.Shadow.Backends = slices.Clone(cfg.Shadow.Backends)
 	for i := range newCfg.Proxy.BackendClusters {
 		newCfg.Proxy.BackendClusters[i].NSServers = slices.Clone(newCfg.Proxy.BackendClusters[i].NSServers)
 	}
@@ -221,6 +224,9 @@ func (cfg *Config) Check() error {
 	}
 
 	if err := cfg.Balance.Check(); err != nil {
+		return err
+	}
+	if err := cfg.Shadow.Check(); err != nil {
 		return err
 	}
 	if cfg.HA.GARPBurstCount < 0 {

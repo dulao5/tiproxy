@@ -33,8 +33,16 @@ const (
 	// tidbTopologyInformationPath means etcd path for storing topology info.
 	// /topology/tidb/{address}/info and /topology/tidb/{address}/ttl
 	tidbTopologyInformationPath = "/topology/tidb/"
+	// tidbRSTopologyInformationPath is an optional dedicated prefix for read-only tidb-rs instances.
+	// /topology/tidb-rs/{address}/info and /topology/tidb-rs/{address}/ttl
+	tidbRSTopologyInformationPath = "/topology/tidb-rs/"
 	// /keyspaces/tidb/{keyspace}/topology/tidb/{address}/info
 	tidbKeyspaceTopologyInformationPath = "/keyspaces/tidb/"
+
+	// RoleLabelKey and RoleReadOnly identify read-only nodes (e.g., tidb-rs) that
+	// must never enter the primary read/write routing pool.
+	RoleLabelKey = "role"
+	RoleReadOnly = "read-only"
 
 	topologySessionTTL    = 45
 	topologyRefreshIntvl  = 30 * time.Second
@@ -102,6 +110,25 @@ type TiDBTopologyInfo struct {
 	// Parsed from the topology path
 	Keyspace string            `json:"-"`
 	Labels   map[string]string `json:"labels"`
+	// FromReadOnlyPrefix is true when this entry was discovered under /topology/tidb-rs/.
+	FromReadOnlyPrefix bool `json:"-"`
+}
+
+// IsReadOnlyLabels reports whether the given backend labels mark the instance as read-only.
+func IsReadOnlyLabels(labels map[string]string) bool {
+	if len(labels) == 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(labels[RoleLabelKey]), RoleReadOnly)
+}
+
+// IsReadOnly reports whether this topology entry represents a read-only backend
+// (either labeled role=read-only or discovered under /topology/tidb-rs/).
+func (t *TiDBTopologyInfo) IsReadOnly() bool {
+	if t == nil {
+		return false
+	}
+	return t.FromReadOnlyPrefix || IsReadOnlyLabels(t.Labels)
 }
 
 // PrometheusInfo is the info of prometheus.
@@ -260,14 +287,25 @@ func (is *InfoSyncer) GetTiDBTopology(ctx context.Context) (map[string]*TiDBTopo
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
+	resReadOnlyPrefix, err := is.etcdCli.Get(ctx, tidbRSTopologyInformationPath, clientv3.WithPrefix())
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
 	resWithKeyspace, err := is.etcdCli.Get(ctx, tidbKeyspaceTopologyInformationPath, clientv3.WithPrefix())
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	kvs := append(resNoKeyspace.Kvs, resWithKeyspace.Kvs...)
+	kvs := append(resNoKeyspace.Kvs, resReadOnlyPrefix.Kvs...)
+	kvs = append(kvs, resWithKeyspace.Kvs...)
 
-	infos := make(map[string]*TiDBTopologyInfo, len(kvs)/2)
-	ttls := make(map[string]struct{}, len(kvs)/2)
+	type topoEntryKey struct {
+		addr               string
+		keyspace           string
+		fromReadOnlyPrefix bool
+	}
+
+	rawInfos := make(map[topoEntryKey]*TiDBTopologyInfo, len(kvs)/2)
+	ttls := make(map[topoEntryKey]struct{}, len(kvs)/2)
 	for _, kv := range kvs {
 		key := hack.String(kv.Key)
 		var keyspace string
@@ -279,20 +317,31 @@ func (is *InfoSyncer) GetTiDBTopology(ctx context.Context) (map[string]*TiDBTopo
 			}
 			keyspace = key[:slashIdx]
 			key = key[slashIdx:]
-			if !strings.HasPrefix(key, tidbTopologyInformationPath) {
-				continue
-			}
 		}
-		key = key[len(tidbTopologyInformationPath):]
+		var fromReadOnlyPrefix bool
+		switch {
+		case strings.HasPrefix(key, tidbTopologyInformationPath):
+			key = key[len(tidbTopologyInformationPath):]
+		case strings.HasPrefix(key, tidbRSTopologyInformationPath):
+			key = key[len(tidbRSTopologyInformationPath):]
+			fromReadOnlyPrefix = true
+		default:
+			continue
+		}
 		// Topology keys are external data, so validate the expected {address}/{type} shape first.
 		addr, suffix, found := strings.Cut(key, "/")
 		if !found || len(addr) == 0 {
 			continue
 		}
 
+		entryKey := topoEntryKey{
+			addr:               addr,
+			keyspace:           keyspace,
+			fromReadOnlyPrefix: fromReadOnlyPrefix,
+		}
 		switch suffix {
 		case ttlSuffix:
-			ttls[addr] = struct{}{}
+			ttls[entryKey] = struct{}{}
 		case infoSuffix:
 			var topology *TiDBTopologyInfo
 			if err = json.Unmarshal(kv.Value, &topology); err != nil {
@@ -301,18 +350,25 @@ func (is *InfoSyncer) GetTiDBTopology(ctx context.Context) (map[string]*TiDBTopo
 			} else if topology == nil {
 				is.lg.Error("topology info is null", zap.String("key", key))
 			} else {
-				infos[addr] = topology
 				topology.Addr = addr
 				topology.Keyspace = keyspace
+				topology.FromReadOnlyPrefix = fromReadOnlyPrefix
+				rawInfos[entryKey] = topology
 			}
 		}
 	}
 
-	for addr := range infos {
+	infos := make(map[string]*TiDBTopologyInfo, len(rawInfos))
+	for entryKey, topology := range rawInfos {
 		// If ttl is empty, maybe the backend is down.
-		if _, ok := ttls[addr]; !ok {
-			delete(infos, addr)
+		if _, ok := ttls[entryKey]; !ok {
+			continue
 		}
+		// Fail closed toward read-only if the same address appears under both prefixes.
+		if prev, exists := infos[entryKey.addr]; exists && prev.IsReadOnly() && !topology.IsReadOnly() {
+			continue
+		}
+		infos[entryKey.addr] = topology
 	}
 	return infos, nil
 }

@@ -115,11 +115,16 @@ func (mhc *mockHealthCheck) removeBackend(addr string) {
 }
 
 type mockHttpHandler struct {
-	t      *testing.T
-	httpOK atomic.Bool
-	status atomic.String
-	config atomic.String
-	wait   atomic.Int64
+	t            *testing.T
+	httpOK       atomic.Bool
+	status       atomic.String
+	config       atomic.String
+	configStatus atomic.Int32
+	wait         atomic.Int64
+}
+
+func (handler *mockHttpHandler) setConfigStatus(code int) {
+	handler.configStatus.Store(int32(code))
 }
 
 func (handler *mockHttpHandler) setHTTPResp(succeed bool) {
@@ -150,10 +155,15 @@ func (handler *mockHttpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		time.Sleep(time.Duration(wait))
 	}
 	if handler.httpOK.Load() {
-		w.WriteHeader(http.StatusOK)
 		if r.RequestURI == statusPathSuffix {
+			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(handler.status.Load()))
 		} else {
+			if code := int(handler.configStatus.Load()); code != 0 && code != http.StatusOK {
+				w.WriteHeader(code)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(handler.config.Load()))
 		}
 	} else {
