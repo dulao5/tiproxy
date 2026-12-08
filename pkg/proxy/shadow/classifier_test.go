@@ -428,4 +428,21 @@ func TestClassifierReviewFixes(t *testing.T) {
 		require.Equal(t, SkipReasonMultiStmt, resNoBackslash.SkipReason)
 		require.True(t, resNoBackslash.MarksTxnDirty)
 	})
+
+	t.Run("pure SET GLOBAL excludes, mixed SET GLOBAL + SESSION pins for resync", func(t *testing.T) {
+		pureGlobal := c.ClassifySQL("SET GLOBAL max_connections = 100", opts)
+		require.Equal(t, ShadowClassExclude, pureGlobal.Class)
+		require.Equal(t, SkipReasonWrite, pureGlobal.SkipReason)
+		require.Equal(t, "set_global", pureGlobal.StmtKind)
+
+		mixed := c.ClassifySQL("SET GLOBAL max_connections = 100, SESSION tidb_snapshot = '2026-01-01 00:00:00'", opts)
+		require.Equal(t, ShadowClassPinSession, mixed.Class)
+		require.True(t, mixed.PinRecoverableAtTxn)
+		require.Equal(t, "set_mixed_global", mixed.StmtKind)
+
+		mixedCommit := c.ClassifySQL("SET GLOBAL max_connections = 100, SESSION autocommit = 1", ClassifyOptions{InExplicitTxn: true, AllowExplicitTxn: true})
+		require.Equal(t, ShadowClassPinSession, mixedCommit.Class)
+		require.True(t, mixedCommit.PinRecoverableAtTxn)
+		require.True(t, mixedCommit.EndsTxn)
+	})
 }

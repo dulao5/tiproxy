@@ -516,7 +516,7 @@ func (s *shadowSession) finishCommand(
 		}
 	}
 	var skipShadowSet, forceShadowAutocommit bool
-	if primaryErr == nil && (ec.classify.StmtKind == "set" || ec.classify.StmtKind == "set_side_effect") {
+	if primaryErr == nil && (ec.classify.StmtKind == "set" || ec.classify.StmtKind == "set_side_effect" || ec.classify.StmtKind == "set_mixed_global") {
 		if ec.cmd == pnet.ComQuery {
 			skipShadowSet, forceShadowAutocommit = s.observeSetStatement(pnet.ParseQueryPacket(ec.request[1:]))
 		} else if ec.cmd == pnet.ComStmtExecute {
@@ -722,6 +722,11 @@ func (s *shadowSession) finishCommand(
 			s.mgr.Stats().RecordSkip(ec.cmdLabel, tsRes.SkipReason)
 			return
 		}
+		if !s.inExplicitTxn && !isErr && !isExplain && s.txReadTSActive && tsRes.ReadTS > 0 {
+			// SET TRANSACTION READ ONLY AS OF TIMESTAMP (tx_read_ts) is one-shot for the
+			// next transaction; Go consumes and clears it when an autocommit KV read finishes.
+			s.txReadTSActive = false
+		}
 		if !isErr && !isExplain && maxTSKey != "" && ec.classify.IsSingleTablePointEq && !hasActiveStaleRead && !staleReadUnknown {
 			if meta.ObservedMaxTS {
 				if _, exists := s.knownMaxTSTemplates[maxTSKey]; !exists && len(s.knownMaxTSTemplates) < maxKnownMaxTSTemplates {
@@ -878,6 +883,13 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 		if !v.IsSystem || v.Value == nil {
 			continue
 		}
+		if name != "autocommit" && name != "max_allowed_packet" {
+			// Session system variable changes (e.g. tidb_isolation_read_engines, sql_mode,
+			// optimizer switches) can change whether a single-table equality query plans as
+			// a MaxTS PointGet; clear the per-session MaxTS template cache so the next
+			// execution re-verifies via @@tidb_last_query_info.
+			clear(s.knownMaxTSTemplates)
+		}
 		_, isDefault := v.Value.(*ast.DefaultExpr)
 		switch name {
 		case "tx_read_ts":
@@ -940,6 +952,7 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 				}
 			}
 		case "tidb_snapshot":
+			s.txReadTSActive = false
 			if isDefault {
 				s.tidbSnapshot = ""
 				s.snapshotUnknown = false

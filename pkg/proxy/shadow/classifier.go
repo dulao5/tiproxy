@@ -558,14 +558,18 @@ func classifyInnerReadOnly(stmt ast.StmtNode, opts ClassifyOptions) ClassifyResu
 }
 
 func classifySetStmt(s *ast.SetStmt, opts ClassifyOptions) ClassifyResult {
+	hasGlobal := false
+	hasNonGlobal := false
 	pinRecoverable := false
 	marksTxnDirty := false
 	endsTxn := false
 	stmtKind := "set"
 	for _, v := range s.Variables {
 		if v.IsGlobal {
-			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, StmtKind: "set_global"}
+			hasGlobal = true
+			continue
 		}
+		hasNonGlobal = true
 		if v.IsSystem && strings.EqualFold(v.Name, "autocommit") && opts.InExplicitTxn && isTruthyAutocommitExpr(v.Value) {
 			// SET autocommit = 1 inside an active transaction implicitly commits it.
 			endsTxn = true
@@ -606,6 +610,25 @@ func classifySetStmt(s *ast.SetStmt, opts ClassifyOptions) ClassifyResult {
 		// produce divergent variable values on tidb-rs; pin and resync from primary instead.
 		if insp.hasUserVarAssign || insp.hasIntoVar || insp.hasSideEffectFunc || insp.hasSystemTable || insp.hasNonDeterministicFunc {
 			pinRecoverable = true
+		}
+	}
+	if hasGlobal && !hasNonGlobal {
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, StmtKind: "set_global"}
+	}
+	if hasGlobal {
+		// Mixed GLOBAL + SESSION/user SET: never forward raw SET GLOBAL to the read-only
+		// shadow backend, but still pin for txn-boundary SHOW SESSION_STATES resync so the
+		// session/user variable mutations are synced and observed locally.
+		if stmtKind == "set" {
+			stmtKind = "set_mixed_global"
+		}
+		return ClassifyResult{
+			Class:               ShadowClassPinSession,
+			PinReason:           PinReasonUserVarAssign,
+			PinRecoverableAtTxn: true,
+			MarksTxnDirty:       marksTxnDirty,
+			EndsTxn:             endsTxn,
+			StmtKind:            stmtKind,
 		}
 	}
 	if pinRecoverable {
