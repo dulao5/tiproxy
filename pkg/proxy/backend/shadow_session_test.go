@@ -568,12 +568,12 @@ func TestShadowSessionEndToEndAndDropResilience(t *testing.T) {
 	require.Equal(t, paramTypes, innerFrame[12:14])
 	require.Equal(t, paramVal, innerFrame[14:])
 
-	// 4. User-var assignment pins session, then next SELECT at finishedTxn triggers in-place
-	// COM_RESET_CONNECTION (0x1f) -> SET SESSION_STATES resync!
+	// 4. User-var assignment pins session at finishedTxn and immediately enqueues in-place
+	// COM_RESET_CONNECTION (0x1f) -> SET SESSION_STATES resync, so the next SELECT compares cleanly.
+	cmdsBeforeResync := len(shadowSrv.recorded())
 	runPrimaryCmd(pnet.MakeQueryPacket("SELECT @v := 1"), 4)
 	require.Equal(t, uint64(1), shadowMgr.Stats().Snapshot().Pinned)
 
-	cmdsBeforeResync := len(shadowSrv.recorded())
 	runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 100"), 4)
 	require.Eventually(t, func() bool {
 		return len(shadowSrv.recorded()) >= cmdsBeforeResync+3
