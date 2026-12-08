@@ -105,6 +105,7 @@ type BCConfig struct {
 	ConnBufferSize                int
 	ProxyProtocol                 bool
 	RequireBackendTLS             bool
+	ShadowMgr                     *ShadowManager
 }
 
 func (cfg *BCConfig) check() {
@@ -181,6 +182,7 @@ type BackendConnManager struct {
 	cpt                capture.Capture
 	meter              Meter
 	fromPublicEndpoint bool
+	shadowSess         *shadowSession
 }
 
 // NewBackendConnManager creates a BackendConnManager.
@@ -423,6 +425,7 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	}
 
 	var stmtID uint32
+	var stmtNumParams uint16
 	mgr.processLock.Lock()
 	defer func() {
 		if err != nil && !pnet.IsMySQLError(err) {
@@ -480,14 +483,30 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	snap := mgr.backendSnap.Load()
 	backendIO := snap.io
 	if cmd == pnet.ComStmtPrepare {
-		mgr.cmdProcessor.prepareEndHook = func(id uint32) {
+		mgr.cmdProcessor.prepareEndHook = func(id uint32, numParams uint16) {
 			stmtID = id
+			stmtNumParams = numParams
 		}
+	}
+	var shadowEC shadowExecContext
+	if mgr.config.ShadowMgr != nil && (mgr.shadowSess != nil || mgr.config.ShadowMgr.Enabled()) {
+		if mgr.shadowSess == nil {
+			mgr.shadowSess = newShadowSession(context.Background(), mgr.config.ShadowMgr, mgr.logger.Named("shadow"), mgr.connectionID)
+		}
+		shadowEC = mgr.shadowSess.prepareCommand(cmd, request, streamingForward, mgr.cmdProcessor, backendIO)
 	}
 	holdRequest, err = mgr.cmdProcessor.executeCmd(request, mgr.clientIO, backendIO, waitingRedirect, streamingForward)
 	if !holdRequest {
 		addCmdMetrics(cmd, backendIO.RemoteAddr().String(), startTime)
 		mgr.updateTraffic(backendIO, snap.backend)
+		if mgr.shadowSess != nil && shadowEC.enabled {
+			mgr.shadowSess.finishCommand(ctx, shadowEC, err, stmtID, stmtNumParams, mgr, backendIO)
+		}
+	} else if mgr.shadowSess != nil && shadowEC.enabled {
+		// Detach tap from the pre-redirect backendIO before redirect runs.
+		if setter, ok := backendIO.(pnet.ForwardTapSetter); ok {
+			setter.SetForwardTap(nil)
+		}
 	}
 	if err != nil {
 		if !pnet.IsMySQLError(err) {
@@ -531,9 +550,15 @@ func (mgr *BackendConnManager) ExecuteCmd(ctx context.Context) (cmd pnet.Command
 	if holdRequest && mgr.closeStatus.Load() < statusNotifyClose {
 		snap = mgr.backendSnap.Load()
 		backendIO = snap.io
+		if mgr.shadowSess != nil {
+			shadowEC = mgr.shadowSess.prepareCommand(cmd, request, streamingForward, mgr.cmdProcessor, backendIO)
+		}
 		_, err = mgr.cmdProcessor.executeCmd(request, mgr.clientIO, backendIO, false, streamingForward)
 		addCmdMetrics(cmd, backendIO.RemoteAddr().String(), startTime)
 		mgr.updateTraffic(backendIO, snap.backend)
+		if mgr.shadowSess != nil && shadowEC.enabled {
+			mgr.shadowSess.finishCommand(ctx, shadowEC, err, stmtID, stmtNumParams, mgr, backendIO)
+		}
 	}
 	return
 }
@@ -959,6 +984,10 @@ func (mgr *BackendConnManager) Close() error {
 	if mgr.cancelFunc != nil {
 		mgr.cancelFunc()
 		mgr.cancelFunc = nil
+	}
+	if mgr.shadowSess != nil {
+		mgr.shadowSess.Close()
+		mgr.shadowSess = nil
 	}
 
 	// OnConnClose may read ServerAddr(), so call it before closing the backend connection.

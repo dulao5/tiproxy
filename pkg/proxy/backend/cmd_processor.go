@@ -27,7 +27,7 @@ type CmdProcessor struct {
 	logger       *zap.Logger
 	// prepareEndHook is called after receiving the first response packet of COM_STMT_PREPARE.
 	// It's set by BackendConnManager for a single ExecuteCmd call.
-	prepareEndHook func(stmtID uint32)
+	prepareEndHook func(stmtID uint32, numParams uint16)
 }
 
 func NewCmdProcessor(logger *zap.Logger) *CmdProcessor {

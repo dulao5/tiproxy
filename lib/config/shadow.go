@@ -28,9 +28,14 @@ const (
 
 // ShadowConfig configures asynchronous shadow-read routing to read-only backends.
 type ShadowConfig struct {
-	Enabled            bool          `yaml:"enabled" toml:"enabled" json:"enabled" reloadable:"true"`
-	TsMode             string        `yaml:"ts-mode" toml:"ts-mode" json:"ts-mode" reloadable:"true"`
-	SkipPkUkPointGet   bool          `yaml:"skip-pk-uk-point-get" toml:"skip-pk-uk-point-get" json:"skip-pk-uk-point-get" reloadable:"true"`
+	Enabled          bool   `yaml:"enabled" toml:"enabled" json:"enabled" reloadable:"true"`
+	TsMode           string `yaml:"ts-mode" toml:"ts-mode" json:"ts-mode" reloadable:"true"`
+	SkipPkUkPointGet bool   `yaml:"skip-pk-uk-point-get" toml:"skip-pk-uk-point-get" json:"skip-pk-uk-point-get" reloadable:"true"`
+	// Backends is an optional static list of shadow backend SQL addresses ("host:port").
+	// Unlike PD-discovered read-only backends, static entries have no status port and skip
+	// the HTTP /config signing-cert probe; operators using static Backends must ensure each
+	// target node is configured with security.session-token-signing-cert and is not listed
+	// in any primary namespace's static backend.instances.
 	Backends           []string      `yaml:"backends,omitempty" toml:"backends,omitempty" json:"backends,omitempty" reloadable:"true"`
 	IncludeExplain     bool          `yaml:"include-explain" toml:"include-explain" json:"include-explain" reloadable:"true"`
 	SafeLastStmtState  bool          `yaml:"safe-last-stmt-state" toml:"safe-last-stmt-state" json:"safe-last-stmt-state" reloadable:"true"`

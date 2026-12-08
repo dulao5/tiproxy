@@ -1,0 +1,602 @@
+// Copyright 2026 PingCAP, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package backend
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pingcap/tiproxy/lib/config"
+	"github.com/pingcap/tiproxy/lib/util/logger"
+	"github.com/pingcap/tiproxy/pkg/balance/observer"
+	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
+	"github.com/pingcap/tiproxy/pkg/proxy/shadow"
+	"github.com/pingcap/tiproxy/pkg/testkit"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+)
+
+type staticShadowPool struct {
+	mu       sync.Mutex
+	backends []observer.ShadowBackend
+	active   map[string]int
+}
+
+func newStaticShadowPool(addr string) *staticShadowPool {
+	return &staticShadowPool{
+		backends: []observer.ShadowBackend{
+			{
+				BackendID:          addr,
+				Addr:               addr,
+				Local:              true,
+				SupportRedirection: true,
+			},
+		},
+		active: make(map[string]int),
+	}
+}
+
+func (p *staticShadowPool) Acquire() (observer.ShadowBackend, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.backends) == 0 {
+		return observer.ShadowBackend{}, false
+	}
+	b := p.backends[0]
+	p.active[b.BackendID]++
+	return b, true
+}
+
+func (p *staticShadowPool) Release(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active[id] > 0 {
+		p.active[id]--
+	}
+}
+
+func (p *staticShadowPool) HealthyCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.backends)
+}
+
+func (p *staticShadowPool) Snapshot() []observer.ShadowBackend {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]observer.ShadowBackend, len(p.backends))
+	copy(out, p.backends)
+	return out
+}
+
+func (p *staticShadowPool) Close() {}
+
+type testConfigGetter struct {
+	mu  sync.RWMutex
+	cfg *config.Config
+}
+
+func (g *testConfigGetter) GetConfig() *config.Config {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.cfg.Clone()
+}
+
+type recordedShadowCmd struct {
+	cmd     byte
+	payload []byte
+}
+
+// mockShadowServer speaks minimal MySQL handshake (accepting tidb_session_token)
+// and records every command sent by TiProxy's shadowSession worker.
+type mockShadowServer struct {
+	t            *testing.T
+	listener     net.Listener
+	addr         string
+	nextStmtID   atomic.Uint32
+	blockCh      chan struct{}
+	blockActive  atomic.Bool
+	closeOnQuery atomic.Bool
+
+	mu         sync.Mutex
+	authPlugin string
+	authToken  string
+	cmds       []recordedShadowCmd
+	conns      []net.Conn
+}
+
+func newMockShadowServer(t *testing.T, initialStmtID uint32) *mockShadowServer {
+	ln, addr := testkit.StartListener(t, "127.0.0.1:0")
+	s := &mockShadowServer{
+		t:        t,
+		listener: ln,
+		addr:     addr,
+		blockCh:  make(chan struct{}),
+	}
+	s.nextStmtID.Store(initialStmtID)
+	go s.serve()
+	t.Cleanup(s.close)
+	return s
+}
+
+func (s *mockShadowServer) pause() {
+	s.mu.Lock()
+	s.blockCh = make(chan struct{})
+	s.mu.Unlock()
+	s.blockActive.Store(true)
+}
+
+func (s *mockShadowServer) resume() {
+	s.blockActive.Store(false)
+	s.mu.Lock()
+	ch := s.blockCh
+	s.mu.Unlock()
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
+}
+
+func (s *mockShadowServer) close() {
+	s.resume()
+	_ = s.listener.Close()
+	s.mu.Lock()
+	for _, c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+}
+
+func (s *mockShadowServer) recorded() []recordedShadowCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]recordedShadowCmd, len(s.cmds))
+	copy(out, s.cmds)
+	return out
+}
+
+func (s *mockShadowServer) serve() {
+	lg, _ := logger.CreateLoggerForTest(s.t)
+	for {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.conns = append(s.conns, conn)
+		s.mu.Unlock()
+		go s.handleConn(conn, lg)
+	}
+}
+
+func (s *mockShadowServer) handleConn(conn net.Conn, lg *zap.Logger) {
+	defer func() { _ = conn.Close() }()
+	pktIO := pnet.NewPacketIO(conn, lg, 0)
+	var salt [20]byte
+	capFlags := pnet.ClientProtocol41 | pnet.ClientSecureConnection | pnet.ClientPluginAuth | pnet.ClientDeprecateEOF | pnet.ClientConnectWithDB
+	if err := pktIO.WritePacket(pnet.MakeInitialHandshake(capFlags, salt, pnet.AuthTiDBSessionToken, "8.5.8-tidb-rs", 1), true); err != nil {
+		return
+	}
+	clientPkt, err := pktIO.ReadPacket()
+	if err != nil {
+		return
+	}
+	resp, err := pnet.ParseHandshakeResponse(clientPkt)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.authPlugin = resp.AuthPlugin
+	s.authToken = string(resp.AuthData)
+	s.mu.Unlock()
+
+	okPkt := []byte{pnet.OKHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}
+	if err := pktIO.WritePacket(okPkt, true); err != nil {
+		return
+	}
+
+	for {
+		pktIO.ResetSequence()
+		req, err := pktIO.ReadPacket()
+		if err != nil || len(req) == 0 {
+			return
+		}
+		if s.blockActive.Load() {
+			s.mu.Lock()
+			ch := s.blockCh
+			s.mu.Unlock()
+			<-ch
+		}
+		if s.closeOnQuery.Load() && req[0] == shadow.ComShadowExec {
+			return
+		}
+		cp := append([]byte(nil), req...)
+		s.mu.Lock()
+		s.cmds = append(s.cmds, recordedShadowCmd{cmd: req[0], payload: cp})
+		s.mu.Unlock()
+
+		switch req[0] {
+		case pnet.ComStmtPrepare.Byte():
+			stmtID := s.nextStmtID.Add(1) - 1
+			// OK: 0x00 + stmtID(4B) + numCols(2B=0) + numParams(2B=1) + filler(1B) + warnings(2B)
+			prepOK := make([]byte, 12)
+			prepOK[0] = pnet.OKHeader.Byte()
+			binary.LittleEndian.PutUint32(prepOK[1:5], stmtID)
+			binary.LittleEndian.PutUint16(prepOK[5:7], 0)
+			binary.LittleEndian.PutUint16(prepOK[7:9], 1)
+			if err := pktIO.WritePacket(prepOK, false); err != nil {
+				return
+			}
+			// 1 parameter ColumnDefinition41 packet
+			if err := pktIO.WritePacket([]byte("param-def"), true); err != nil {
+				return
+			}
+		case pnet.ComStmtClose.Byte():
+			// No reply for COM_STMT_CLOSE.
+		default:
+			if err := pktIO.WritePacket(okPkt, true); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func makePrimaryOK(status, warnings uint16) []byte {
+	b := []byte{pnet.OKHeader.Byte(), 0, 0, 0, 0, 0, 0}
+	binary.LittleEndian.PutUint16(b[3:5], status)
+	binary.LittleEndian.PutUint16(b[5:7], warnings)
+	return b
+}
+
+func makePrimaryResultSetPackets(colName, rowVal string, warnings uint16) [][]byte {
+	col := []byte("col-" + colName)
+	row := append([]byte{byte(len(rowVal))}, []byte(rowVal)...)
+	okEOF := []byte{pnet.EOFHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}
+	binary.LittleEndian.PutUint16(okEOF[5:7], warnings)
+	return [][]byte{
+		{1},
+		col,
+		row,
+		okEOF,
+	}
+}
+
+func TestShadowSessionEndToEndAndDropResilience(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+	shadowSrv := newMockShadowServer(t, 77)
+
+	cfg := config.NewConfig()
+	cfg.Shadow.Enabled = true
+	cfg.Shadow.TsMode = config.ShadowTsModeLastQueryInfo
+	cfg.Shadow.SafeLastStmtState = true
+	cfg.Shadow.SkipPkUkPointGet = true
+	cfg.Shadow.MaxConnQueueLen = 2 // small queue to exercise drop-not-block backpressure
+	cfg.Shadow.ExecTimeout = 2 * time.Second
+	cfg.Shadow.TokenVerifyTimeout = 2 * time.Second
+
+	cfgGetter := &testConfigGetter{cfg: cfg}
+	pool := newStaticShadowPool(shadowSrv.addr)
+	shadowMgr := NewShadowManager(lg.Named("shadow_mgr"), pool, cfgGetter, nil, nil)
+
+	// Wire primary mock PacketIO pair via net.Pipe.
+	primaryProxyConn, primaryServerConn := net.Pipe()
+	clientProxyConn, clientAppConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = primaryProxyConn.Close()
+		_ = primaryServerConn.Close()
+		_ = clientProxyConn.Close()
+		_ = clientAppConn.Close()
+	})
+
+	primaryIO := pnet.NewPacketIO(primaryProxyConn, lg.Named("primary_io"), 0)
+	clientIO := pnet.NewPacketIO(clientProxyConn, lg.Named("client_io"), 0)
+	primarySrvIO := pnet.NewPacketIO(primaryServerConn, lg.Named("primary_srv"), 0)
+	clientAppIO := pnet.NewPacketIO(clientAppConn, lg.Named("client_app"), 0)
+
+	var lastQueryInfoHits atomic.Int32
+	var primaryWarnings atomic.Uint32
+	// Primary mock server loop (emulates stock Go TiDB v8.5.8).
+	go func() {
+		for {
+			primarySrvIO.ResetSequence()
+			req, err := primarySrvIO.ReadPacket()
+			if err != nil || len(req) == 0 {
+				return
+			}
+			switch req[0] {
+			case pnet.ComQuery.Byte():
+				sql := pnet.ParseQueryPacket(req[1:])
+				switch {
+				case sql == sqlQueryState:
+					// Return 2-column ResultSet: Session_states, Session_token
+					statesJSON := `{"current-db":"test"}`
+					token := "test-session-token-123"
+					col1 := pnet.DumpLengthEncodedString(nil, []byte("def"))
+					col1 = pnet.DumpLengthEncodedString(col1, nil)
+					col1 = pnet.DumpLengthEncodedString(col1, nil)
+					col1 = pnet.DumpLengthEncodedString(col1, nil)
+					col1 = pnet.DumpLengthEncodedString(col1, []byte(sessionStatesCol))
+					col1 = pnet.DumpLengthEncodedString(col1, []byte(sessionStatesCol))
+					col1 = append(col1, 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+
+					col2 := pnet.DumpLengthEncodedString(nil, []byte("def"))
+					col2 = pnet.DumpLengthEncodedString(col2, nil)
+					col2 = pnet.DumpLengthEncodedString(col2, nil)
+					col2 = pnet.DumpLengthEncodedString(col2, nil)
+					col2 = pnet.DumpLengthEncodedString(col2, []byte(sessionTokenCol))
+					col2 = pnet.DumpLengthEncodedString(col2, []byte(sessionTokenCol))
+					col2 = append(col2, 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+
+					var row []byte
+					row = pnet.DumpLengthEncodedString(row, []byte(statesJSON))
+					row = pnet.DumpLengthEncodedString(row, []byte(token))
+
+					okEOF := []byte{pnet.EOFHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}
+					_ = primarySrvIO.WritePacket([]byte{2}, false)
+					_ = primarySrvIO.WritePacket(col1, false)
+					_ = primarySrvIO.WritePacket(col2, false)
+					_ = primarySrvIO.WritePacket(row, false)
+					_ = primarySrvIO.WritePacket(okEOF, true)
+
+				case sql == shadow.SQLSelectLastQueryInfo:
+					lastQueryInfoHits.Add(1)
+					infoJSON := `{"txn_scope":"global","start_ts":450000000000000555,"for_update_ts":450000000000000555}`
+					col := pnet.DumpLengthEncodedString(nil, []byte("def"))
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = pnet.DumpLengthEncodedString(col, []byte("@@tidb_last_query_info"))
+					col = pnet.DumpLengthEncodedString(col, nil)
+					col = append(col, 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+					row := pnet.DumpLengthEncodedString(nil, []byte(infoJSON))
+					okEOF := []byte{pnet.EOFHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}
+					_ = primarySrvIO.WritePacket([]byte{1}, false)
+					_ = primarySrvIO.WritePacket(col, false)
+					_ = primarySrvIO.WritePacket(row, false)
+					_ = primarySrvIO.WritePacket(okEOF, true)
+
+				case strings.HasPrefix(sql, "SELECT"):
+					pkts := makePrimaryResultSetPackets("a", "hello", uint16(primaryWarnings.Load()))
+					for i, pkt := range pkts {
+						_ = primarySrvIO.WritePacket(pkt, i == len(pkts)-1)
+					}
+
+				default:
+					_ = primarySrvIO.WritePacket(makePrimaryOK(0x0002, 0), true)
+				}
+
+			case pnet.ComStmtPrepare.Byte():
+				prepOK := make([]byte, 12)
+				prepOK[0] = pnet.OKHeader.Byte()
+				binary.LittleEndian.PutUint32(prepOK[1:5], 1) // primary stmtID = 1
+				binary.LittleEndian.PutUint16(prepOK[5:7], 0)
+				binary.LittleEndian.PutUint16(prepOK[7:9], 1) // 1 param
+				_ = primarySrvIO.WritePacket(prepOK, false)
+				_ = primarySrvIO.WritePacket([]byte("param-def"), true)
+
+			case pnet.ComStmtExecute.Byte():
+				pkts := makePrimaryResultSetPackets("val", "row1", 0)
+				for i, pkt := range pkts {
+					_ = primarySrvIO.WritePacket(pkt, i == len(pkts)-1)
+				}
+			}
+		}
+	}()
+
+	bcCfg := &BCConfig{ShadowMgr: shadowMgr}
+	bcCfg.check()
+	mgr := NewBackendConnManager(lg.Named("mgr"), nil, nil, 1001, bcCfg, nil)
+	mgr.authenticator.user = "root"
+	mgr.authenticator.dbname = "test"
+	mgr.authenticator.capability = pnet.ClientProtocol41 | pnet.ClientSecureConnection | pnet.ClientPluginAuth | pnet.ClientDeprecateEOF | pnet.ClientConnectWithDB
+	mgr.cmdProcessor.capability = mgr.authenticator.capability
+	mgr.clientIO = clientIO
+	mgr.publishBackend(primaryIO, nil)
+	mgr.shadowSess = newShadowSession(context.Background(), shadowMgr, lg.Named("shadow_sess"), 1001)
+	t.Cleanup(func() {
+		mgr.shadowSess.Close()
+	})
+
+	runPrimaryCmd := func(req []byte, expectPackets int) {
+		t.Helper()
+		clientIO.ResetSequence()
+		clientAppIO.ResetSequence()
+		done := make(chan error, 1)
+		go func() {
+			for range expectPackets {
+				if _, err := clientAppIO.ReadPacket(); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+
+		cmd := pnet.Command(req[0])
+		var prepID uint32
+		var prepParams uint16
+		if cmd == pnet.ComStmtPrepare {
+			mgr.cmdProcessor.prepareEndHook = func(id uint32, numParams uint16) {
+				prepID = id
+				prepParams = numParams
+			}
+		}
+		ec := mgr.shadowSess.prepareCommand(cmd, req, false, mgr.cmdProcessor, primaryIO)
+		_, err := mgr.cmdProcessor.executeCmd(req, clientIO, primaryIO, false, false)
+		require.NoError(t, err)
+		require.NoError(t, <-done)
+		mgr.shadowSess.finishCommand(context.Background(), ec, err, prepID, prepParams, mgr, primaryIO)
+		mgr.cmdProcessor.prepareEndHook = nil
+	}
+
+	// 1. Plain SELECT -> lazy attach (SHOW SESSION_STATES -> token auth -> SET SESSION_STATES) + COM_SHADOW_EXEC!
+	runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		cmds := shadowSrv.recorded()
+		return len(cmds) >= 2 && cmds[len(cmds)-1].cmd == shadow.ComShadowExec
+	}, 2*time.Second, 10*time.Millisecond)
+
+	shadowSrv.mu.Lock()
+	require.Equal(t, pnet.AuthTiDBSessionToken, shadowSrv.authPlugin)
+	require.Equal(t, "test-session-token-123", shadowSrv.authToken)
+	shadowSrv.mu.Unlock()
+
+	cmds := shadowSrv.recorded()
+	require.Equal(t, pnet.ComQuery.Byte(), cmds[0].cmd)
+	require.Contains(t, string(cmds[0].payload[1:]), "SET SESSION_STATES")
+	lastExec := cmds[len(cmds)-1].payload
+	require.Equal(t, shadow.ComShadowExec, lastExec[0])
+	hdr := lastExec[1 : 1+shadow.ShadowEnvelopeHeaderLen]
+	require.Equal(t, shadow.ShadowEnvelopeVersion, hdr[0])
+	require.Equal(t, shadow.FlagTsPinned, hdr[1])
+	require.Equal(t, uint64(450000000000000555), binary.LittleEndian.Uint64(hdr[2:10]))
+	require.Equal(t, shadow.ResultKindResultSet, hdr[10])
+	require.Equal(t, uint64(1), binary.LittleEndian.Uint64(hdr[107:115])) // row_count == 1
+	require.Equal(t, pnet.ComQuery.Byte(), hdr[164])
+	require.Equal(t, "SELECT a FROM t WHERE k = 1", string(lastExec[1+shadow.ShadowEnvelopeHeaderLen:]))
+
+	// 2. Query with warning_count > 0 -> skips @@tidb_last_query_info (SHOW WARNINGS preserved!).
+	hitsBefore := lastQueryInfoHits.Load()
+	primaryWarnings.Store(2)
+	runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	primaryWarnings.Store(0)
+	require.Equal(t, hitsBefore, lastQueryInfoHits.Load())
+	require.Equal(t, uint64(1), shadowMgr.Stats().Snapshot().SkippedPreserveWarning)
+
+	// 3. COM_STMT_PREPARE (primary ID=1, shadow ID=77) + M2 param_types drop resilience!
+	prepReq := append([]byte{pnet.ComStmtPrepare.Byte()}, []byte("SELECT val FROM t WHERE k = ?")...)
+	runPrimaryCmd(prepReq, 2)
+	require.Eventually(t, func() bool {
+		for _, c := range shadowSrv.recorded() {
+			if c.cmd == pnet.ComStmtPrepare.Byte() {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Pause shadow backend, fill queue with 3 dummy SELECTs so queue_full drops the flag=1 execute!
+	shadowSrv.pause()
+	paramTypes := []byte{0x03, 0x00} // MYSQL_TYPE_LONG
+	paramVal := []byte{42, 0, 0, 0}
+	execFlag1 := make([]byte, 10)
+	execFlag1[0] = pnet.ComStmtExecute.Byte()
+	binary.LittleEndian.PutUint32(execFlag1[1:5], 1)
+	binary.LittleEndian.PutUint32(execFlag1[6:10], 1)
+	execFlag1 = append(execFlag1, 0x00, 0x01) // nullBitmap=0x00, new_params_bound_flag=1
+	execFlag1 = append(execFlag1, paramTypes...)
+	execFlag1 = append(execFlag1, paramVal...)
+
+	// Flood queue (len 2 + 1 in-flight on worker = 3) so the 4th (execFlag1) is guaranteed dropped!
+	for range 4 {
+		runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 9"), 4)
+	}
+	runPrimaryCmd(execFlag1, 4) // Dropped by queue_full, YET lastBoundParamTypes MUST be cached!
+	require.GreaterOrEqual(t, shadowMgr.Stats().Snapshot().DroppedBackpressure, uint64(1))
+
+	// Resume shadow, wait for backlog to drain, then send flag=0 execute!
+	shadowSrv.resume()
+	require.Eventually(t, func() bool {
+		return len(mgr.shadowSess.taskCh) == 0 && mgr.shadowSess.connQueueBytes.Load() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	execFlag0 := make([]byte, 10)
+	execFlag0[0] = pnet.ComStmtExecute.Byte()
+	binary.LittleEndian.PutUint32(execFlag0[1:5], 1)
+	binary.LittleEndian.PutUint32(execFlag0[6:10], 1)
+	execFlag0 = append(execFlag0, 0x00, 0x00) // nullBitmap=0x00, new_params_bound_flag=0 (NO types on wire!)
+	execFlag0 = append(execFlag0, paramVal...)
+
+	cmdsBeforeExec0 := len(shadowSrv.recorded())
+	runPrimaryCmd(execFlag0, 4)
+	require.Eventually(t, func() bool {
+		return len(shadowSrv.recorded()) > cmdsBeforeExec0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Verify shadow received COM_SHADOW_EXEC wrapping COM_STMT_EXECUTE with shadowStmtID=77 AND flag=1 + cached paramTypes!
+	cmds = shadowSrv.recorded()
+	execShadowPkt := cmds[len(cmds)-1].payload
+	require.Equal(t, shadow.ComShadowExec, execShadowPkt[0])
+	innerFrame := execShadowPkt[1+shadow.ShadowEnvelopeHeaderLen-1:] // starts at inner_cmd [164]
+	require.Equal(t, pnet.ComStmtExecute.Byte(), innerFrame[0])
+	require.Equal(t, uint32(77), binary.LittleEndian.Uint32(innerFrame[1:5]))
+	require.Equal(t, byte(1), innerFrame[11]) // rewritten to new_params_bound_flag=1!
+	require.Equal(t, paramTypes, innerFrame[12:14])
+	require.Equal(t, paramVal, innerFrame[14:])
+
+	// 4. User-var assignment pins session, then next SELECT at finishedTxn triggers in-place
+	// COM_RESET_CONNECTION (0x1f) -> SET SESSION_STATES resync!
+	runPrimaryCmd(pnet.MakeQueryPacket("SELECT @v := 1"), 4)
+	require.Equal(t, uint64(1), shadowMgr.Stats().Snapshot().Pinned)
+
+	cmdsBeforeResync := len(shadowSrv.recorded())
+	runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 100"), 4)
+	require.Eventually(t, func() bool {
+		return len(shadowSrv.recorded()) >= cmdsBeforeResync+3
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cmds = shadowSrv.recorded()[cmdsBeforeResync:]
+	require.Equal(t, pnet.ComResetConnection.Byte(), cmds[0].cmd)
+	require.Equal(t, pnet.ComQuery.Byte(), cmds[1].cmd)
+	require.Contains(t, string(cmds[1].payload[1:]), "SET SESSION_STATES")
+	require.Equal(t, shadow.ComShadowExec, cmds[2].cmd)
+
+	// 4b. BEGIN / COMMIT / SET autocommit=0 are tracked locally and NOT forwarded to shadow
+	// (tidb-rs executes COM_SHADOW_EXEC at the primary's pinned read_ts outside local explicit txns).
+	cmdsBeforeTxn := len(shadowSrv.recorded())
+	runPrimaryCmd(pnet.MakeQueryPacket("BEGIN"), 1)
+	runPrimaryCmd(pnet.MakeQueryPacket("SET autocommit = 0"), 1)
+	runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 101"), 4)
+	runPrimaryCmd(pnet.MakeQueryPacket("COMMIT"), 1)
+	runPrimaryCmd(pnet.MakeQueryPacket("SET autocommit = 1"), 1)
+	require.Eventually(t, func() bool {
+		return len(shadowSrv.recorded()) > cmdsBeforeTxn
+	}, 2*time.Second, 10*time.Millisecond)
+	// Give worker a brief window to ensure no extra BEGIN/COMMIT/SET autocommit packets arrived.
+	time.Sleep(50 * time.Millisecond)
+	txnCmds := shadowSrv.recorded()[cmdsBeforeTxn:]
+	require.Len(t, txnCmds, 1)
+	require.Equal(t, shadow.ComShadowExec, txnCmds[0].cmd)
+
+	// 5. Shadow crash isolation: kill shadow server mid-flight -> primary still succeeds with 0 error!
+	shadowSrv.closeOnQuery.Store(true)
+	runPrimaryCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 200"), 4)
+	require.Eventually(t, func() bool {
+		return shadowMgr.Stats().Snapshot().DroppedOther >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestSessionStatesHasAutocommitOff(t *testing.T) {
+	require.True(t, sessionStatesHasAutocommitOff(`{"sys-vars":{"autocommit":"0"}}`))
+	require.True(t, sessionStatesHasAutocommitOff(`{"sys-vars":{"autocommit":"OFF"}}`))
+	require.False(t, sessionStatesHasAutocommitOff(`{"sys-vars":{"autocommit":"1"}}`))
+	require.False(t, sessionStatesHasAutocommitOff(`{"sys-vars":{"autocommit":"ON"}}`))
+	require.False(t, sessionStatesHasAutocommitOff(`{"current-db":"test"}`))
+}
+
+func TestShadowSessionMetadataTracking(t *testing.T) {
+	s := &shadowSession{}
+	s.applyPrimarySessionStatesMeta(`{"current-db":"information_schema","sys-vars":{"sql_mode":"NO_BACKSLASH_ESCAPES","transaction_isolation":"READ-COMMITTED","tidb_snapshot":"2026-01-01 00:00:00","tidb_read_staleness":"-5"}}`)
+	require.Equal(t, "information_schema", s.currentDB)
+	require.True(t, s.sqlMode.HasNoBackslashEscapesMode())
+	require.True(t, s.isReadCommitted)
+	require.Equal(t, "2026-01-01 00:00:00", s.tidbSnapshot)
+	require.Equal(t, "-5", s.tidbReadStaleness)
+
+	s.observeUseStatement("USE appdb")
+	require.Equal(t, "appdb", s.currentDB)
+
+	skip, force := s.observeSetStatement("SET tidb_snapshot = '', tidb_read_staleness = 0")
+	require.False(t, skip)
+	require.False(t, force)
+	require.Empty(t, s.tidbSnapshot)
+	require.Empty(t, s.tidbReadStaleness)
+}

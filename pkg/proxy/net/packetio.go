@@ -279,6 +279,20 @@ type PacketIO interface {
 	SetCompressionAlgorithm(algorithm CompressAlgorithm, zstdLevel int) error
 }
 
+// ForwardTap observes packets forwarded by PacketIO.ForwardUntil without buffering
+// the full response in memory. Write receives raw wire frames (including 4-byte
+// MySQL headers) from the ReadFrom fast path, while FeedLogical receives complete
+// logical packet payloads from the ReadPacket path.
+type ForwardTap interface {
+	io.Writer
+	FeedLogical(payload []byte)
+}
+
+// ForwardTapSetter installs or clears a per-command ForwardTap on a PacketIO.
+type ForwardTapSetter interface {
+	SetForwardTap(tap ForwardTap)
+}
+
 // PacketIO is a helper to read and write sql and proxy protocol.
 type packetIO struct {
 	// keepAliveMu covers lastKeepAlive and the setsockopt below it.
@@ -292,12 +306,19 @@ type packetIO struct {
 	rawConn        net.Conn
 	readWriter     packetReadWriter
 	limitReader    io.LimitedReader // reuse memory to reduce allocation
+	forwardTap     ForwardTap
 	logger         *zap.Logger
 	remoteAddr     net.Addr
 	wrap           error
 	header         [4]byte // reuse memory to reduce allocation
 	inPackets      uint64
 	outPackets     uint64
+}
+
+// SetForwardTap attaches a streaming tap for subsequent ForwardUntil calls on this PacketIO.
+// Pass nil to detach.
+func (p *packetIO) SetForwardTap(tap ForwardTap) {
+	p.forwardTap = tap
 }
 
 func NewPacketIO(conn net.Conn, lg *zap.Logger, bufferSize int, opts ...PacketIOption) *packetIO {
@@ -520,6 +541,9 @@ func (p *packetIO) ForwardUntil(destIO PacketIO, isEnd func(firstByte byte, firs
 			if err != nil {
 				return p.wrapErr(errors.Wrap(err, ErrReadConn))
 			}
+			if p.forwardTap != nil {
+				p.forwardTap.FeedLogical(data)
+			}
 			if err := destIO.WritePacket(data, false); err != nil {
 				err = errors.Wrap(err, ErrWriteConn)
 				if dest != nil {
@@ -533,7 +557,11 @@ func (p *packetIO) ForwardUntil(destIO PacketIO, isEnd func(firstByte byte, firs
 				// Sequence may be different (e.g. with compression) so we can't just copy the data to the destination.
 				dest.readWriter.SetSequence(dest.readWriter.Sequence() + 1)
 				p.limitReader.N = int64(length + 4)
-				if _, err := dest.readWriter.ReadFrom(&p.limitReader); err != nil {
+				var src io.Reader = &p.limitReader
+				if p.forwardTap != nil {
+					src = io.TeeReader(&p.limitReader, p.forwardTap)
+				}
+				if _, err := dest.readWriter.ReadFrom(src); err != nil {
 					if errors.Is(err, bufio.ErrWriteFail) {
 						return dest.wrapErr(errors.Wrap(err, ErrWriteConn))
 					}

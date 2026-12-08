@@ -438,6 +438,11 @@ func (f *PhysicalFrameTap) Tap() *StreamDigestTap {
 	return f.tap
 }
 
+// FeedLogical implements pnet.ForwardTap for complete logical packets returned by ReadPacket.
+func (f *PhysicalFrameTap) FeedLogical(payload []byte) {
+	f.tap.FeedLogicalPacket(payload)
+}
+
 // Write consumes raw wire bytes (including 4-byte MySQL physical headers) copied by ForwardUntil.
 // It always returns len(p), nil so it can never fail or interrupt the primary client stream.
 func (f *PhysicalFrameTap) Write(p []byte) (int, error) {

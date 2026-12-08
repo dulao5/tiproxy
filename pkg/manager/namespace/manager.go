@@ -9,6 +9,8 @@ package namespace
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/pingcap/tiproxy/lib/config"
@@ -64,6 +66,15 @@ func (mgr *namespaceManager) buildNamespace(cfg *config.Namespace) (*Namespace, 
 		return mgr.newNamespace(cfg)
 	}
 	logger := mgr.logger.With(zap.String("namespace", cfg.Namespace))
+
+	if mgr.cfgMgr != nil && len(cfg.Backend.Instances) > 0 {
+		shadowBackends := mgr.cfgMgr.GetConfig().Shadow.Backends
+		for _, inst := range cfg.Backend.Instances {
+			if slices.Contains(shadowBackends, strings.TrimSpace(inst)) {
+				return nil, fmt.Errorf("namespace %q static backend instance %q overlaps with shadow.backends", cfg.Namespace, inst)
+			}
+		}
+	}
 
 	healthCheckCfg := config.NewDefaultHealthCheckConfig()
 	dynamicFetcher := observer.NewPDFetcher(mgr.tpFetcher, logger.Named("be_fetcher"), healthCheckCfg)
