@@ -33,6 +33,7 @@ const (
 	LabelBackend = "backend"
 	LabelTraffic = "traffic"
 	LabelReplay  = "replay"
+	LabelShadow  = "shadow"
 )
 
 // MetricsManager manages metrics.
@@ -131,6 +132,11 @@ func init() {
 		CrossLocationBytesCounter,
 		ReplayPendingCmdsGauge,
 		ReplayWaitTime,
+		ShadowRequestsCounter,
+		ShadowSkippedCounter,
+		ShadowDroppedCounter,
+		ShadowResyncCounter,
+		ShadowTsFetchDurationHistogram,
 	}
 }
 

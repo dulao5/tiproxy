@@ -62,6 +62,7 @@ When adding or modifying features, prefer extending existing packages before cre
 - `pkg/proxy/net/` - Parses and packages MySQL-wire packets.
 - `pkg/proxy/peeractive/` - Detects definitive peer socket closure with platform-specific raw socket probes and a portable buffered fallback.
 - `pkg/proxy/proxyprotocol/` - Parses and fills the Proxy Protocol header.
+- `pkg/proxy/shadow/` - Statement classification, wire result digesting, envelope encoding, and coverage stats for asynchronous shadow reads.
 - `pkg/sctx/` - Defines the global context.
 - `pkg/server/` - Starts and stops the TiProxy server, including proxy service, API service, and other managers.
 - `pkg/server/api/` - Starts and stops the TiProxy API service.
