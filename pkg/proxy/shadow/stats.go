@@ -75,6 +75,7 @@ type StatsSnapshot struct {
 	DroppedNoBackend       uint64            `json:"dropped_no_backend"`
 	DroppedOther           uint64            `json:"dropped_other"`
 	ResyncOK               uint64            `json:"resync_ok"`
+	ResyncSkipped          uint64            `json:"resync_skipped"`
 	ResyncFailed           uint64            `json:"resync_failed"`
 	SkippedByReason        map[string]uint64 `json:"skipped_by_reason"`
 	DroppedByReason        map[string]uint64 `json:"dropped_by_reason"`
@@ -83,11 +84,12 @@ type StatsSnapshot struct {
 // Stats tracks per-category shadow coverage counters in memory (for the HTTP
 // status API) while mirroring every increment to Prometheus metrics.
 type Stats struct {
-	shadowed    atomic.Uint64
-	stateSynced atomic.Uint64
-	pinned      atomic.Uint64
-	resyncOK    atomic.Uint64
-	resyncFail  atomic.Uint64
+	shadowed      atomic.Uint64
+	stateSynced   atomic.Uint64
+	pinned        atomic.Uint64
+	resyncOK      atomic.Uint64
+	resyncSkipped atomic.Uint64
+	resyncFail    atomic.Uint64
 
 	mu      sync.RWMutex
 	skipped map[string]uint64
@@ -130,9 +132,12 @@ func (s *Stats) RecordDrop(reason string) {
 
 func (s *Stats) RecordResync(result string) {
 	metrics.ShadowResyncCounter.WithLabelValues(result).Inc()
-	if result == ResyncResultOK {
+	switch result {
+	case ResyncResultOK:
 		s.resyncOK.Add(1)
-	} else {
+	case ResyncResultSkipped8146, ResyncResultSkippedBindings:
+		s.resyncSkipped.Add(1)
+	default:
 		s.resyncFail.Add(1)
 	}
 }
@@ -147,6 +152,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		StateSynced:     s.stateSynced.Load(),
 		Pinned:          s.pinned.Load(),
 		ResyncOK:        s.resyncOK.Load(),
+		ResyncSkipped:   s.resyncSkipped.Load(),
 		ResyncFailed:    s.resyncFail.Load(),
 		SkippedByReason: make(map[string]uint64),
 		DroppedByReason: make(map[string]uint64),

@@ -112,6 +112,10 @@ const (
 // StreamDigestTap computes a WireDigest incrementally from logical MySQL response
 // packets (without 4-byte physical headers, with >16 MiB packets already reassembled).
 // It eliminates ClientDeprecateEOF framing differences and handles mid-stream ERR (0xff).
+//
+// Scope: single-result-set commands only (Complete becomes true after the first terminal
+// OK/EOF/ERR packet and ignores SERVER_MORE_RESULTS_EXISTS, because multi-statement
+// queries are excluded from shadow comparison by the classifier).
 type StreamDigestTap struct {
 	protoMode    uint8
 	deprecateEOF bool

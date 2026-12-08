@@ -5,6 +5,7 @@ package shadow
 
 import (
 	"encoding/binary"
+	"sync"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -227,11 +228,16 @@ func TestClassifierMatrix(t *testing.T) {
 		require.Equal(t, ShadowClassExclude, fetchRes.Class)
 		require.Equal(t, SkipReasonCursorOrLongData, fetchRes.SkipReason)
 
-		// COM_STMT_EXECUTE without cursor flag -> delegates to prepared SQL.
+		// COM_STMT_EXECUTE without prepared SQL fails closed in ClassifyCommand.
 		execPkt := make([]byte, 10)
 		execPkt[0] = pnet.ComStmtExecute.Byte()
 		binary.LittleEndian.PutUint32(execPkt[1:5], 7)
 		execPkt[5] = 0x00
+		cmdOnlyRes := c.ClassifyCommand(pnet.ComStmtExecute, execPkt, defaultOpts)
+		require.Equal(t, ShadowClassExclude, cmdOnlyRes.Class)
+		require.Equal(t, SkipReasonUnpreparedStmt, cmdOnlyRes.SkipReason)
+
+		// COM_STMT_EXECUTE without cursor flag -> delegates to prepared SQL.
 		id, ok := ExtractExecuteStmtID(execPkt)
 		require.True(t, ok)
 		require.Equal(t, uint32(7), id)
@@ -239,10 +245,174 @@ func TestClassifierMatrix(t *testing.T) {
 		require.Equal(t, ShadowClassCompare, execRes.Class)
 		require.True(t, execRes.IsSingleTablePointEq)
 
-		// COM_STMT_EXECUTE with CURSOR_TYPE_READ_ONLY (0x01) -> excluded.
-		execPkt[5] = 0x01
-		execRes = c.ClassifyPreparedExecute(execPkt, "SELECT a FROM t WHERE id = ?", defaultOpts)
-		require.Equal(t, ShadowClassExclude, execRes.Class)
-		require.Equal(t, SkipReasonCursorOrLongData, execRes.SkipReason)
+		// Any non-zero cursor/flags byte -> excluded.
+		for _, flagByte := range []byte{0x01, 0x02, 0x04} {
+			execPkt[5] = flagByte
+			execRes = c.ClassifyPreparedExecute(execPkt, "SELECT a FROM t WHERE id = ?", defaultOpts)
+			require.Equal(t, ShadowClassExclude, execRes.Class)
+			require.Equal(t, SkipReasonCursorOrLongData, execRes.SkipReason)
+		}
+	})
+}
+
+func TestClassifierConcurrentRace(t *testing.T) {
+	c := NewClassifier()
+	opts := ClassifyOptions{AllowExplicitTxn: true}
+
+	type workload struct {
+		sql       string
+		wantClass StmtShadowClass
+	}
+	cases := []workload{
+		{sql: "INSERT INTO t VALUES (1); DELETE FROM t WHERE id = 1", wantClass: ShadowClassExclude},
+		{sql: "SELECT 1; SELECT 2", wantClass: ShadowClassExclude},
+		{sql: "SELECT a FROM t WHERE id = 1", wantClass: ShadowClassCompare},
+		{sql: "UPDATE t SET a = 2 WHERE id = 1", wantClass: ShadowClassExclude},
+		{sql: "SET @x = 42", wantClass: ShadowClassStateSync},
+		{sql: "SELECT @v := 1", wantClass: ShadowClassPinSession},
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 200 {
+				tc := cases[(worker+i)%len(cases)]
+				res := c.ClassifySQL(tc.sql, opts)
+				require.Equal(t, tc.wantClass, res.Class, "sql=%s", tc.sql)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestClassifierReviewFixes(t *testing.T) {
+	c := NewClassifier()
+	opts := ClassifyOptions{AllowExplicitTxn: true}
+
+	t.Run("SET value full inspection", func(t *testing.T) {
+		res := c.ClassifySQL("SET @x = NEXTVAL(seq_a)", opts)
+		require.Equal(t, ShadowClassExclude, res.Class)
+		require.Equal(t, SkipReasonWrite, res.SkipReason)
+		require.True(t, res.MarksTxnDirty)
+
+		res = c.ClassifySQL("SET @x = (SELECT a FROM t WHERE id = 1 FOR UPDATE)", ClassifyOptions{InExplicitTxn: true, AllowExplicitTxn: true})
+		require.Equal(t, ShadowClassExclude, res.Class)
+		require.Equal(t, SkipReasonWrite, res.SkipReason)
+		require.True(t, res.MarksTxnDirty)
+
+		res = c.ClassifySQL("SET @x = SLEEP(10)", opts)
+		require.Equal(t, ShadowClassExclude, res.Class)
+		require.Equal(t, SkipReasonSideEffectFunc, res.SkipReason)
+
+		for _, sql := range []string{
+			"SET @x = UUID()",
+			"SET @x = CONNECTION_ID()",
+			"SET @x = (SELECT COUNT(*) FROM information_schema.processlist)",
+			"SET @x = NOW()",
+		} {
+			res = c.ClassifySQL(sql, opts)
+			require.Equal(t, ShadowClassPinSession, res.Class, "sql=%s", sql)
+			require.Equal(t, PinReasonUserVarAssign, res.PinReason, "sql=%s", sql)
+			require.True(t, res.PinRecoverableAtTxn, "sql=%s", sql)
+		}
+
+		res = c.ClassifySQL("SET @x = 42", opts)
+		require.Equal(t, ShadowClassStateSync, res.Class)
+	})
+
+	t.Run("sequence functions and tidb_current_tso", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT NEXTVAL(s)",
+			"SELECT NEXT VALUE FOR s",
+			"SELECT SETVAL(s, 10)",
+			"DO NEXTVAL(s)",
+		} {
+			res := c.ClassifySQL(sql, opts)
+			require.Equal(t, ShadowClassExclude, res.Class, "sql=%s", sql)
+			require.Equal(t, SkipReasonWrite, res.SkipReason, "sql=%s", sql)
+			require.True(t, res.MarksTxnDirty, "sql=%s", sql)
+		}
+		for _, sql := range []string{
+			"SELECT LASTVAL(s)",
+			"SELECT TIDB_CURRENT_TSO()",
+		} {
+			res := c.ClassifySQL(sql, opts)
+			require.Equal(t, ShadowClassExclude, res.Class, "sql=%s", sql)
+			require.Equal(t, SkipReasonSideEffectFunc, res.SkipReason, "sql=%s", sql)
+		}
+	})
+
+	t.Run("unqualified system table via CurrentDB", func(t *testing.T) {
+		res := c.ClassifySQL("SELECT * FROM tables", ClassifyOptions{CurrentDB: "information_schema", AllowExplicitTxn: true})
+		require.Equal(t, ShadowClassExclude, res.Class)
+		require.Equal(t, SkipReasonSystemTable, res.SkipReason)
+
+		res = c.ClassifySQL("SELECT * FROM tables", ClassifyOptions{CurrentDB: "appdb", AllowExplicitTxn: true})
+		require.Equal(t, ShadowClassCompare, res.Class)
+	})
+
+	t.Run("state-mutating excluded statements pin", func(t *testing.T) {
+		for _, sql := range []string{
+			"USE db2; SELECT 1",
+			"SET @a = 1; SELECT 1",
+			"SET ROLE r1",
+			"SET DEFAULT ROLE ALL TO u1",
+			"SET RESOURCE GROUP rg1",
+			"EXECUTE s1",
+		} {
+			res := c.ClassifySQL(sql, opts)
+			require.Equal(t, ShadowClassPinSession, res.Class, "sql=%s", sql)
+			require.Equal(t, PinReasonSessionState, res.PinReason, "sql=%s", sql)
+			require.True(t, res.PinRecoverableAtTxn, "sql=%s", sql)
+		}
+	})
+
+	t.Run("implicit commits and COMMIT/ROLLBACK AND CHAIN", func(t *testing.T) {
+		for _, sql := range []string{
+			"CREATE TABLE t2 (id INT)",
+			"ALTER TABLE t ADD COLUMN c INT",
+			"DROP TABLE t2",
+			"GRANT SELECT ON db.t TO u1",
+			"ANALYZE TABLE t",
+		} {
+			res := c.ClassifySQL(sql, ClassifyOptions{InExplicitTxn: true, AllowExplicitTxn: true})
+			require.True(t, res.EndsTxn, "sql=%s", sql)
+		}
+		// CREATE/DROP TEMPORARY TABLE do not implicitly commit.
+		require.False(t, c.ClassifySQL("CREATE TEMPORARY TABLE tmp (id INT)", ClassifyOptions{InExplicitTxn: true}).EndsTxn)
+		require.False(t, c.ClassifySQL("DROP TEMPORARY TABLE tmp", ClassifyOptions{InExplicitTxn: true}).EndsTxn)
+
+		// BEGIN inside an active txn implicitly commits the previous txn.
+		beginInTxn := c.ClassifySQL("BEGIN", ClassifyOptions{InExplicitTxn: true})
+		require.True(t, beginInTxn.StartsTxn)
+		require.True(t, beginInTxn.EndsTxn)
+
+		// COMMIT/ROLLBACK AND CHAIN both end and start a txn.
+		commitChain := c.ClassifySQL("COMMIT AND CHAIN", opts)
+		require.True(t, commitChain.EndsTxn)
+		require.True(t, commitChain.StartsTxn)
+
+		rbChain := c.ClassifySQL("ROLLBACK AND CHAIN", opts)
+		require.True(t, rbChain.EndsTxn)
+		require.True(t, rbChain.StartsTxn)
+	})
+
+	t.Run("AS OF TIMESTAMP is not a point-equality MaxTS skip candidate", func(t *testing.T) {
+		res := c.ClassifySQL("SELECT * FROM t AS OF TIMESTAMP '2026-01-01 00:00:00' WHERE id = 1", opts)
+		require.Equal(t, ShadowClassCompare, res.Class)
+		require.False(t, res.IsSingleTablePointEq)
+	})
+
+	t.Run("NO_BACKSLASH_ESCAPES changes multi-statement parsing", func(t *testing.T) {
+		sql := `SELECT 'a\'; DELETE FROM t; -- '`
+		resDefault := c.ClassifySQL(sql, opts)
+		require.Equal(t, ShadowClassCompare, resDefault.Class)
+
+		resNoBackslash := c.ClassifySQL(sql, ClassifyOptions{SQLMode: pmysql.ModeNoBackslashEscapes, AllowExplicitTxn: true})
+		require.Equal(t, ShadowClassExclude, resNoBackslash.Class)
+		require.Equal(t, SkipReasonMultiStmt, resNoBackslash.SkipReason)
+		require.True(t, resNoBackslash.MarksTxnDirty)
 	})
 }

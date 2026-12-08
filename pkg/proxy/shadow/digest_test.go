@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"testing"
 
 	pnet "github.com/pingcap/tiproxy/pkg/proxy/net"
@@ -232,4 +233,39 @@ func TestEncodeShadowExecPacketLayout(t *testing.T) {
 
 	require.Equal(t, pnet.MaxPayloadLen-ShadowEnvelopeHeaderLen, MaxInnerRequestLen(0))
 	require.Equal(t, 4096-ShadowEnvelopeHeaderLen, MaxInnerRequestLen(4096))
+}
+
+// TestDigestGoldenVectors pins fixed SHA-256 hex vectors matching tidb-rs DigestPacketSink
+// so any accidental wire-digest drift on the Go side fails immediately.
+func TestDigestGoldenVectors(t *testing.T) {
+	col1 := []byte("col-def-1")
+	col2 := []byte("col-def-2")
+	row1 := []byte("\x011\x05alpha")
+	row2 := []byte("\x012\x04beta")
+
+	tap := NewStreamDigestTap(ProtoModeText, true)
+	tap.FeedLogicalPacket([]byte{2})
+	tap.FeedLogicalPacket(col1)
+	tap.FeedLogicalPacket(col2)
+	tap.FeedLogicalPacket(row1)
+	tap.FeedLogicalPacket(row2)
+	tap.FeedLogicalPacket(row1) // duplicate row exercises multiset addition
+	tap.FeedLogicalPacket(makeOKPacket(pnet.EOFHeader.Byte(), 0, 0, 0x0002, 0))
+	require.True(t, tap.Complete())
+
+	d := tap.Digest()
+	require.Equal(t, ResultKindResultSet, d.ResultKind)
+	require.Equal(t, uint64(3), d.RowCount)
+	require.Equal(t, "b5bb4414f8adcb6119823d6e6484ca59b5ed6533ed94695c24864464e49a2da8", hex.EncodeToString(d.ColDigest[:]))
+	require.Equal(t, "1d2d87d3e3dc11b4cbfbf74b1e3df6ad5f9b510dc8aa1aa10bc2889c28745b5c", hex.EncodeToString(d.OrderedDigest[:]))
+	require.Equal(t, "c408e340eb408d7301f6e493c0fcecc8aa11fcd6fa54505fc9f6d7457bdcdd0b", hex.EncodeToString(d.UnorderedDigest[:]))
+
+	errTap := NewStreamDigestTap(ProtoModeText, true)
+	errTap.FeedLogicalPacket(makeErrPacket(1146, "42S02", "Table 'test.missing' doesn't exist"))
+	require.True(t, errTap.Complete())
+	ed := errTap.Digest()
+	require.Equal(t, ResultKindERR, ed.ResultKind)
+	require.Equal(t, uint16(1146), ed.ErrCode)
+	require.Equal(t, [5]byte{'4', '2', 'S', '0', '2'}, ed.SQLState)
+	require.Equal(t, "21f60b6a07f8c95d30bf7df6b56dc5814c40a8c906c9a8776103d54fb52fb123", hex.EncodeToString(ed.ErrMsgDigest[:]))
 }

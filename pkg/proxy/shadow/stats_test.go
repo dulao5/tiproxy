@@ -28,6 +28,8 @@ func TestStatsSnapshotCategories(t *testing.T) {
 	s.RecordDrop(DropReasonNoBackend)
 	s.RecordResync(ResyncResultOK)
 	s.RecordResync(ResyncResultSkipped8146)
+	s.RecordResync(ResyncResultSkippedBindings)
+	s.RecordResync(ResyncResultFailed)
 	s.ObserveTsFetch(250 * time.Microsecond)
 
 	snap := s.Snapshot()
@@ -44,6 +46,7 @@ func TestStatsSnapshotCategories(t *testing.T) {
 	require.Equal(t, uint64(2), snap.DroppedBackpressure)
 	require.Equal(t, uint64(1), snap.DroppedNoBackend)
 	require.Equal(t, uint64(1), snap.ResyncOK)
+	require.Equal(t, uint64(2), snap.ResyncSkipped)
 	require.Equal(t, uint64(1), snap.ResyncFailed)
 	require.Equal(t, uint64(1), snap.SkippedByReason[SkipReasonStreamingLarge])
 	require.Equal(t, uint64(1), snap.DroppedByReason[DropReasonQueueFull])

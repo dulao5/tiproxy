@@ -36,11 +36,17 @@ const (
 	PinReasonLockTables    = "lock_tables"
 	PinReasonAdvisoryLock  = "advisory_lock"
 	PinReasonUserVarAssign = "user_var_assign"
+	PinReasonSessionState  = "session_state"
 )
 
 // ClassifyOptions provides session context needed to classify a statement.
+// Callers must keep SQLMode and CurrentDB in sync with the live session:
+// for example, NO_BACKSLASH_ESCAPES changes string literal parsing (which can turn
+// a single statement into a multi-statement), and CurrentDB is required to detect
+// unqualified reads of information_schema/performance_schema/metrics_schema tables.
 type ClassifyOptions struct {
 	SQLMode          pmysql.SQLMode
+	CurrentDB        string
 	IncludeExplain   bool
 	InExplicitTxn    bool
 	TxnDirty         bool
@@ -116,28 +122,34 @@ func (c *Classifier) ClassifyCommand(cmd pnet.Command, payload []byte, opts Clas
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonCursorOrLongData, StmtKind: "stmt_fetch"}
 
 	case pnet.ComStmtExecute:
-		if len(payload) < 10 {
-			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonParseError, StmtKind: "stmt_execute"}
+		if res, ok := checkStmtExecuteHeader(payload); !ok {
+			return res
 		}
-		// Flags byte is at offset 5 (1B cmd + 4B stmt_id). Bit 0 is CURSOR_TYPE_READ_ONLY.
-		flags := payload[5]
-		if flags&0x01 != 0 {
-			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonCursorOrLongData, StmtKind: "stmt_execute"}
-		}
-		// Caller refines with ClassifyPreparedExecute using the prepared statement's SQL.
-		return ClassifyResult{Class: ShadowClassCompare, StmtKind: "stmt_execute"}
+		// Without the prepared SQL text we cannot tell reads from writes; fail closed.
+		// Callers with tracked prepared statements must use ClassifyPreparedExecute.
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonUnpreparedStmt, StmtKind: "stmt_execute"}
 
 	default:
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonUnsupportedCmd, StmtKind: cmd.String()}
 	}
 }
 
+func checkStmtExecuteHeader(payload []byte) (ClassifyResult, bool) {
+	if len(payload) < 10 {
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonParseError, StmtKind: "stmt_execute"}, false
+	}
+	// Flags byte is at offset 5 (1B cmd + 4B stmt_id). Reject any non-zero cursor/flag bit.
+	if payload[5] != 0 {
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonCursorOrLongData, StmtKind: "stmt_execute"}, false
+	}
+	return ClassifyResult{}, true
+}
+
 // ClassifyPreparedExecute evaluates a COM_STMT_EXECUTE packet against its prepared SQL text
 // and current session/transaction options.
 func (c *Classifier) ClassifyPreparedExecute(payload []byte, preparedSQL string, opts ClassifyOptions) ClassifyResult {
-	base := c.ClassifyCommand(pnet.ComStmtExecute, payload, opts)
-	if base.Class == ShadowClassExclude {
-		return base
+	if res, ok := checkStmtExecuteHeader(payload); !ok {
+		return res
 	}
 	if preparedSQL == "" {
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonUnpreparedStmt, StmtKind: "stmt_execute"}
@@ -167,10 +179,14 @@ func (c *Classifier) ClassifySQL(sql string, opts ClassifyOptions) ClassifyResul
 	}
 
 	p := c.pool.Get().(*parser.Parser)
+	// Return the parser to the pool only after classification finishes:
+	// TiDB's Parser.ParseSQL returns a slice backed by parser.result that the next Parse reuses.
+	defer func() {
+		p.SetSQLMode(pmysql.ModeNone)
+		c.pool.Put(p)
+	}()
 	p.SetSQLMode(opts.SQLMode)
 	stmts, _, err := p.ParseSQL(sql)
-	p.SetSQLMode(pmysql.ModeNone)
-	c.pool.Put(p)
 
 	if err != nil {
 		return ClassifyResult{
@@ -206,12 +222,23 @@ func (c *Classifier) classifyMultiStmt(stmts []ast.StmtNode, opts ClassifyOption
 		if sub.EndsTxn {
 			res.EndsTxn = true
 		}
-		if sub.Class == ShadowClassPinSession {
+		switch sub.Class {
+		case ShadowClassPinSession:
 			res.Class = ShadowClassPinSession
 			res.SkipReason = ""
 			if res.PinReason == "" || !sub.PinRecoverableAtTxn {
 				res.PinReason = sub.PinReason
 				res.PinRecoverableAtTxn = sub.PinRecoverableAtTxn
+			}
+		case ShadowClassStateSync:
+			// Multi-statements are never mirrored directly, so any state-mutating
+			// sub-statement (e.g. `USE db2; SELECT 1` or `SET @a=1; SELECT 1`)
+			// must pin the session for a clean txn-boundary resync.
+			if res.Class != ShadowClassPinSession {
+				res.Class = ShadowClassPinSession
+				res.SkipReason = ""
+				res.PinReason = PinReasonSessionState
+				res.PinRecoverableAtTxn = true
 			}
 		}
 	}
@@ -236,7 +263,7 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 		return ClassifyResult{Class: ShadowClassStateSync, StmtKind: "use"}
 
 	case *ast.SetStmt:
-		return classifySetStmt(s)
+		return classifySetStmt(s, opts)
 
 	case *ast.SetSessionStatesStmt:
 		return ClassifyResult{Class: ShadowClassStateSync, StmtKind: "set_session_states"}
@@ -247,18 +274,52 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 	case *ast.DeallocateStmt:
 		return ClassifyResult{Class: ShadowClassStateSync, StmtKind: "deallocate"}
 
+	case *ast.ExecuteStmt:
+		// Text-protocol EXECUTE can run an arbitrary prepared body (including SET, temp tables,
+		// user-var assignments, or DML); pin for txn-boundary resync and mark active txn dirty.
+		return ClassifyResult{
+			Class:               ShadowClassPinSession,
+			PinReason:           PinReasonSessionState,
+			PinRecoverableAtTxn: true,
+			MarksTxnDirty:       opts.InExplicitTxn,
+			StmtKind:            "execute",
+		}
+
+	case *ast.SetRoleStmt, *ast.SetDefaultRoleStmt, *ast.SetResourceGroupStmt:
+		return ClassifyResult{
+			Class:               ShadowClassPinSession,
+			PinReason:           PinReasonSessionState,
+			PinRecoverableAtTxn: true,
+			StmtKind:            "set_session_state",
+		}
+
 	case *ast.BeginStmt:
-		return ClassifyResult{Class: ShadowClassStateSync, StartsTxn: true, StmtKind: "begin"}
+		return ClassifyResult{
+			Class:     ShadowClassStateSync,
+			StartsTxn: true,
+			EndsTxn:   opts.InExplicitTxn,
+			StmtKind:  "begin",
+		}
 
 	case *ast.CommitStmt:
-		return ClassifyResult{Class: ShadowClassStateSync, EndsTxn: true, StmtKind: "commit"}
+		return ClassifyResult{
+			Class:     ShadowClassStateSync,
+			EndsTxn:   true,
+			StartsTxn: s.CompletionType == ast.CompletionTypeChain,
+			StmtKind:  "commit",
+		}
 
 	case *ast.RollbackStmt:
 		if s.SavepointName != "" {
 			// ROLLBACK TO SAVEPOINT does not end the enclosing transaction.
 			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, StmtKind: "rollback_savepoint"}
 		}
-		return ClassifyResult{Class: ShadowClassStateSync, EndsTxn: true, StmtKind: "rollback"}
+		return ClassifyResult{
+			Class:     ShadowClassStateSync,
+			EndsTxn:   true,
+			StartsTxn: s.CompletionType == ast.CompletionTypeChain,
+			StmtKind:  "rollback",
+		}
 
 	case *ast.CreateTableStmt:
 		if s.TemporaryKeyword != ast.TemporaryNone {
@@ -270,15 +331,19 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 				StmtKind:            "create_temp_table",
 			}
 		}
-		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, StmtKind: "ddl"}
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, EndsTxn: true, StmtKind: "ddl"}
 
 	case *ast.DropTableStmt:
-		res := ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, StmtKind: "ddl"}
 		if s.TemporaryKeyword != ast.TemporaryNone {
-			res.MayUnpinSession = true
-			res.StmtKind = "drop_temp_table"
+			return ClassifyResult{
+				Class:           ShadowClassExclude,
+				SkipReason:      SkipReasonWrite,
+				MarksTxnDirty:   true,
+				MayUnpinSession: true,
+				StmtKind:        "drop_temp_table",
+			}
 		}
-		return res
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, EndsTxn: true, StmtKind: "ddl"}
 
 	case *ast.LockTablesStmt:
 		return ClassifyResult{
@@ -286,6 +351,7 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 			PinReason:           PinReasonLockTables,
 			PinRecoverableAtTxn: false,
 			MarksTxnDirty:       true,
+			EndsTxn:             true,
 			StmtKind:            "lock_tables",
 		}
 
@@ -294,11 +360,20 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 			Class:           ShadowClassExclude,
 			SkipReason:      SkipReasonWrite,
 			MayUnpinSession: true,
+			EndsTxn:         true,
 			StmtKind:        "unlock_tables",
 		}
 
 	case *ast.DoStmt:
-		v := inspectNode(s)
+		v := inspectNode(s, opts.CurrentDB)
+		if v.hasLockRead || v.hasIntoFile || v.hasSeqWrite {
+			return ClassifyResult{
+				Class:         ShadowClassExclude,
+				SkipReason:    SkipReasonWrite,
+				MarksTxnDirty: true,
+				StmtKind:      "do",
+			}
+		}
 		if v.hasAdvisoryLock {
 			return ClassifyResult{
 				Class:               ShadowClassPinSession,
@@ -321,13 +396,19 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 	case *ast.ShowStmt:
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonSystemTable, StmtKind: "show"}
 
-	case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.LoadDataStmt, *ast.ImportIntoStmt:
+	case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.ImportIntoStmt:
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, StmtKind: "dml"}
 
+	case *ast.LoadDataStmt:
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, EndsTxn: true, StmtKind: "dml"}
+
 	case ast.DDLNode, *ast.AnalyzeTableStmt, *ast.GrantStmt, *ast.RevokeStmt,
-		*ast.AdminStmt, *ast.FlushStmt, *ast.KillStmt, *ast.ShutdownStmt,
+		*ast.GrantRoleStmt, *ast.RevokeRoleStmt,
 		*ast.AlterUserStmt, *ast.CreateUserStmt, *ast.DropUserStmt, *ast.RenameUserStmt,
-		*ast.SetPwdStmt, *ast.SetRoleStmt, *ast.SetDefaultRoleStmt,
+		*ast.SetPwdStmt:
+		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, EndsTxn: true, StmtKind: "write_admin"}
+
+	case *ast.AdminStmt, *ast.FlushStmt, *ast.KillStmt, *ast.ShutdownStmt,
 		*ast.CreateBindingStmt, *ast.DropBindingStmt, *ast.SavepointStmt, *ast.ReleaseSavepointStmt:
 		return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, MarksTxnDirty: true, StmtKind: "write_admin"}
 
@@ -344,7 +425,7 @@ func (c *Classifier) classifySingleStmt(stmt ast.StmtNode, opts ClassifyOptions)
 }
 
 func classifySelectOrSetOpr(root ast.Node, topSelect *ast.SelectStmt, opts ClassifyOptions) ClassifyResult {
-	v := inspectNode(root)
+	v := inspectNode(root, opts.CurrentDB)
 	if v.hasLockRead {
 		return ClassifyResult{
 			Class:         ShadowClassExclude,
@@ -359,6 +440,14 @@ func classifySelectOrSetOpr(root ast.Node, topSelect *ast.SelectStmt, opts Class
 			SkipReason:    SkipReasonWrite,
 			MarksTxnDirty: true,
 			StmtKind:      "select_into_file",
+		}
+	}
+	if v.hasSeqWrite {
+		return ClassifyResult{
+			Class:         ShadowClassExclude,
+			SkipReason:    SkipReasonWrite,
+			MarksTxnDirty: true,
+			StmtKind:      "select_sequence",
 		}
 	}
 	if v.hasAdvisoryLock {
@@ -464,41 +553,79 @@ func classifyInnerReadOnly(stmt ast.StmtNode, opts ClassifyOptions) ClassifyResu
 	}
 }
 
-func classifySetStmt(s *ast.SetStmt) ClassifyResult {
+func classifySetStmt(s *ast.SetStmt, opts ClassifyOptions) ClassifyResult {
+	pinRecoverable := false
 	for _, v := range s.Variables {
 		if v.IsGlobal {
 			return ClassifyResult{Class: ShadowClassExclude, SkipReason: SkipReasonWrite, StmtKind: "set_global"}
 		}
-		if v.Value != nil {
-			insp := inspectNode(v.Value)
-			if insp.hasAdvisoryLock {
-				return ClassifyResult{
-					Class:               ShadowClassPinSession,
-					PinReason:           PinReasonAdvisoryLock,
-					PinRecoverableAtTxn: false,
-					MayUnpinSession:     insp.hasReleaseLock,
-					StmtKind:            "set",
-				}
+		if v.Value == nil {
+			continue
+		}
+		insp := inspectNode(v.Value, opts.CurrentDB)
+		// Locks, file writes, or sequence allocations must never run on the shadow backend
+		// and invalidate in-txn shadow consistency.
+		if insp.hasLockRead || insp.hasIntoFile || insp.hasSeqWrite {
+			return ClassifyResult{
+				Class:         ShadowClassExclude,
+				SkipReason:    SkipReasonWrite,
+				MarksTxnDirty: true,
+				StmtKind:      "set_side_effect",
 			}
+		}
+		// Blocking calls (SLEEP / BENCHMARK) must not stall the shadow connection.
+		if insp.hasBlockingFunc {
+			return ClassifyResult{
+				Class:         ShadowClassExclude,
+				SkipReason:    SkipReasonSideEffectFunc,
+				MarksTxnDirty: opts.InExplicitTxn,
+				StmtKind:      "set_side_effect",
+			}
+		}
+		if insp.hasAdvisoryLock {
+			return ClassifyResult{
+				Class:               ShadowClassPinSession,
+				PinReason:           PinReasonAdvisoryLock,
+				PinRecoverableAtTxn: false,
+				MayUnpinSession:     insp.hasReleaseLock,
+				StmtKind:            "set",
+			}
+		}
+		// Non-deterministic, node-local, or system-table expressions in SET values would
+		// produce divergent variable values on tidb-rs; pin and resync from primary instead.
+		if insp.hasUserVarAssign || insp.hasIntoVar || insp.hasSideEffectFunc || insp.hasSystemTable || insp.hasNonDeterministicFunc {
+			pinRecoverable = true
+		}
+	}
+	if pinRecoverable {
+		return ClassifyResult{
+			Class:               ShadowClassPinSession,
+			PinReason:           PinReasonUserVarAssign,
+			PinRecoverableAtTxn: true,
+			StmtKind:            "set",
 		}
 	}
 	return ClassifyResult{Class: ShadowClassStateSync, StmtKind: "set"}
 }
 
 type astInspector struct {
-	hasLockRead       bool
-	hasIntoFile       bool
-	hasIntoVar        bool
-	hasAdvisoryLock   bool
-	hasReleaseLock    bool
-	hasUserVarAssign  bool
-	hasSystemTable    bool
-	hasSideEffectFunc bool
-	hasCalcFoundRows  bool
+	currentDB               string
+	hasLockRead             bool
+	hasIntoFile             bool
+	hasIntoVar              bool
+	hasSeqWrite             bool
+	hasBlockingFunc         bool
+	hasAdvisoryLock         bool
+	hasReleaseLock          bool
+	hasUserVarAssign        bool
+	hasSystemTable          bool
+	hasSideEffectFunc       bool
+	hasNonDeterministicFunc bool
+	hasCalcFoundRows        bool
 }
 
-func inspectNode(root ast.Node) *astInspector {
-	v := &astInspector{}
+func inspectNode(root ast.Node, currentDB string) *astInspector {
+	v := &astInspector{currentDB: strings.ToLower(strings.TrimSpace(currentDB))}
 	root.Accept(v)
 	return v
 }
@@ -522,6 +649,9 @@ func (v *astInspector) Enter(in ast.Node) (ast.Node, bool) {
 
 	case *ast.TableName:
 		schema := strings.ToLower(n.Schema.L)
+		if schema == "" {
+			schema = v.currentDB
+		}
 		if schema == "information_schema" || schema == "metrics_schema" || schema == "performance_schema" {
 			v.hasSystemTable = true
 		}
@@ -534,12 +664,23 @@ func (v *astInspector) Enter(in ast.Node) (ast.Node, bool) {
 		case "release_lock", "release_all_locks":
 			v.hasAdvisoryLock = true
 			v.hasReleaseLock = true
-		case "last_insert_id", "found_rows", "row_count", "connection_id",
+		case "nextval", "setval":
+			v.hasSeqWrite = true
+		case "sleep", "benchmark":
+			v.hasBlockingFunc = true
+			v.hasSideEffectFunc = true
+		case "lastval", "tidb_current_tso",
+			"last_insert_id", "found_rows", "row_count", "connection_id",
 			"tidb_is_ddl_owner", "tidb_version", "tidb_decode_plan", "tidb_decode_binary_plan",
 			"tidb_decode_key", "tidb_parse_tso", "tidb_bounded_staleness", "tidb_mvcc_info",
-			"tidb_row_checksum", "current_resource_group", "benchmark", "sleep",
+			"tidb_row_checksum", "current_resource_group",
 			"is_free_lock", "is_used_lock", "tidb_shard":
 			v.hasSideEffectFunc = true
+		case "uuid", "uuid_short", "rand", "random_bytes",
+			"now", "current_timestamp", "localtime", "localtimestamp", "sysdate",
+			"curdate", "current_date", "curtime", "current_time", "unix_timestamp",
+			"utc_date", "utc_time", "utc_timestamp", "version":
+			v.hasNonDeterministicFunc = true
 		}
 
 	case *ast.VariableExpr:
@@ -583,7 +724,7 @@ func isSingleTablePointEquality(sel *ast.SelectStmt) bool {
 	if sel.With != nil || sel.Distinct || sel.GroupBy != nil || sel.Having != nil || len(sel.WindowSpecs) > 0 {
 		return false
 	}
-	// Must be a single plain table (no joins, no derived tables).
+	// Must be a single plain table (no joins, no derived tables, no AS OF stale read).
 	join := sel.From.TableRefs
 	if join.Right != nil {
 		return false
@@ -592,10 +733,11 @@ func isSingleTablePointEquality(sel *ast.SelectStmt) bool {
 	if !ok {
 		return false
 	}
-	if _, ok := ts.Source.(*ast.TableName); !ok {
+	tn, ok := ts.Source.(*ast.TableName)
+	if !ok || tn.AsOf != nil {
 		return false
 	}
-	// Reject subqueries and aggregates anywhere in the select.
+	// Reject subqueries, aggregates, and AS OF clauses anywhere in the select.
 	subCheck := &pointEqBlocker{}
 	sel.Accept(subCheck)
 	if subCheck.blocked {
@@ -610,7 +752,7 @@ type pointEqBlocker struct {
 
 func (b *pointEqBlocker) Enter(in ast.Node) (ast.Node, bool) {
 	switch in.(type) {
-	case *ast.SubqueryExpr, *ast.ExistsSubqueryExpr, *ast.AggregateFuncExpr, *ast.WindowFuncExpr:
+	case *ast.SubqueryExpr, *ast.ExistsSubqueryExpr, *ast.AggregateFuncExpr, *ast.WindowFuncExpr, *ast.AsOfClause:
 		b.blocked = true
 		return in, true
 	}
