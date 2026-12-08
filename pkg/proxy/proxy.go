@@ -405,7 +405,7 @@ func (s *SQLServer) Close() error {
 	s.mu.RLock()
 	s.logger.Info("force closing connections", zap.Int("conn_count", len(s.mu.clients)))
 	for _, conn := range s.mu.clients {
-		if err := conn.Close(); err != nil {
+		if err := conn.ForceClose(); err != nil {
 			s.logger.Warn("close connection error", zap.Error(err))
 		}
 	}

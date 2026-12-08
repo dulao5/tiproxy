@@ -54,20 +54,36 @@ func (mbf *mockBackendFetcher) GetBackendList(context.Context) (map[string]*Back
 	mbf.Lock()
 	defer mbf.Unlock()
 	backends := make(map[string]*BackendInfo, len(mbf.backends))
-	maps.Copy(backends, mbf.backends)
+	for k, v := range mbf.backends {
+		if v == nil {
+			backends[k] = nil
+			continue
+		}
+		cp := *v
+		cp.Labels = maps.Clone(v.Labels)
+		backends[k] = &cp
+	}
 	return backends, nil
 }
 
 func (mbf *mockBackendFetcher) setBackend(addr string, info *BackendInfo) {
 	mbf.Lock()
 	defer mbf.Unlock()
-	mbf.backends[addr] = info
+	if info != nil {
+		cp := *info
+		cp.Labels = maps.Clone(info.Labels)
+		mbf.backends[addr] = &cp
+	} else {
+		mbf.backends[addr] = nil
+	}
 }
 
 func (mbf *mockBackendFetcher) setLabels(addr string, labels map[string]string) {
 	mbf.Lock()
 	defer mbf.Unlock()
-	mbf.backends[addr].Labels = labels
+	cp := *mbf.backends[addr]
+	cp.Labels = maps.Clone(labels)
+	mbf.backends[addr] = &cp
 }
 
 func (mbf *mockBackendFetcher) removeBackend(addr string) {
