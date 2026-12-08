@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tiproxy/lib/config"
 	"github.com/pingcap/tiproxy/lib/util/logger"
 	"github.com/pingcap/tiproxy/pkg/balance/observer"
@@ -1206,4 +1207,75 @@ func TestShadowSessionRepeatedRejectedSetBacksOff(t *testing.T) {
 	}
 	extraHits := h.showStateHits.Load() - hitsAfterAttach
 	require.LessOrEqual(t, extraHits, int32(2), "repeated rejected SETs must back off SHOW SESSION_STATES")
+}
+
+func TestShadowSessionFollowUpNits(t *testing.T) {
+	t.Run("txReadTSActive clears after autocommit KV read so MaxTS fast path resumes", func(t *testing.T) {
+		h := newShadowTestHarness(t, nil)
+		// Attach and warm a known MaxTS template.
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE id = 1"), 4)
+		require.Eventually(t, func() bool {
+			return len(h.shadowSrv.recorded()) >= 2
+		}, 2*time.Second, 10*time.Millisecond)
+		key := h.mgr.shadowSess.currentDB + "\x00q:" + parser.Normalize("SELECT a FROM t WHERE id = 1", "ON")
+		h.mgr.shadowSess.knownMaxTSTemplates[key] = 1
+
+		// SET TRANSACTION READ ONLY AS OF TIMESTAMP sets txReadTSActive=true.
+		h.runCmd(pnet.MakeQueryPacket("SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'"), 1)
+		require.True(t, h.mgr.shadowSess.txReadTSActive)
+		// Re-populate template cache (the SET cleared it) to test the fast path directly.
+		h.mgr.shadowSess.knownMaxTSTemplates[key] = 1
+
+		hitsBefore := h.lastQueryInfoHits.Load()
+		// First autocommit KV read must query @@tidb_last_query_info (gets finite TS > 0) and then clear txReadTSActive.
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE id = 2"), 4)
+		require.Equal(t, hitsBefore+1, h.lastQueryInfoHits.Load())
+		require.False(t, h.mgr.shadowSess.txReadTSActive)
+
+		// Next autocommit point-get uses knownMaxTSTemplates with 0 extra @@tidb_last_query_info RTTs.
+		h.mgr.shadowSess.knownMaxTSTemplates[key] = 1
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE id = 3"), 4)
+		require.Equal(t, hitsBefore+1, h.lastQueryInfoHits.Load())
+	})
+
+	t.Run("mixed SET GLOBAL + SESSION updates local tracking and resyncs without sending SET GLOBAL to shadow", func(t *testing.T) {
+		h := newShadowTestHarness(t, nil)
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+		require.Eventually(t, func() bool {
+			return len(h.shadowSrv.recorded()) >= 2
+		}, 2*time.Second, 10*time.Millisecond)
+
+		hitsBefore := h.showStateHits.Load()
+		cmdsBefore := len(h.shadowSrv.recorded())
+		h.primaryStateJSON.Store(`{"current-db":"test","sys-vars":{"tidb_snapshot":"2026-01-01 00:00:00"}}`)
+		h.runCmd(pnet.MakeQueryPacket("SET GLOBAL max_connections = 100, SESSION tidb_snapshot = '2026-01-01 00:00:00'"), 1)
+		require.Equal(t, "2026-01-01 00:00:00", h.mgr.shadowSess.tidbSnapshot)
+		require.Equal(t, hitsBefore+1, h.showStateHits.Load(), "mixed SET GLOBAL+SESSION must resync via SHOW SESSION_STATES")
+
+		require.Eventually(t, func() bool {
+			return len(h.shadowSrv.recorded()) >= cmdsBefore+2
+		}, 2*time.Second, 10*time.Millisecond)
+		for _, rec := range h.shadowSrv.recorded()[cmdsBefore:] {
+			require.NotContains(t, string(rec.payload), "SET GLOBAL", "SET GLOBAL must never be forwarded directly to shadow")
+		}
+
+		// Also verify observeSetStatement itself updates local tracking even without resync (e.g. inside explicit txn).
+		sLocal := &shadowSession{knownMaxTSTemplates: make(map[string]uint32)}
+		sLocal.observeSetStatement("SET GLOBAL max_connections = 100, SESSION tidb_snapshot = '2026-02-02 00:00:00'")
+		require.Equal(t, "2026-02-02 00:00:00", sLocal.tidbSnapshot)
+	})
+
+	t.Run("planner-affecting session SET clears knownMaxTSTemplates while autocommit and user vars preserve it", func(t *testing.T) {
+		s := &shadowSession{knownMaxTSTemplates: make(map[string]uint32)}
+		s.knownMaxTSTemplates["test\x00select `a` from `t` where `id` = ?"] = 5
+
+		s.observeSetStatement("SET autocommit = 1")
+		require.Len(t, s.knownMaxTSTemplates, 1)
+
+		s.observeSetStatement("SET @user_var = 42")
+		require.Len(t, s.knownMaxTSTemplates, 1)
+
+		s.observeSetStatement("SET SESSION tidb_isolation_read_engines = 'tiflash'")
+		require.Empty(t, s.knownMaxTSTemplates)
+	})
 }

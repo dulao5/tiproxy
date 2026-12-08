@@ -216,4 +216,46 @@ func TestLastQueryInfoTsProvider(t *testing.T) {
 		require.Equal(t, uint64(450000000000000111), res.ReadTS)
 		require.True(t, res.Pinned)
 	})
+
+	t.Run("zero TS on autocommit single-table point-equality maps to unpinned MaxTS (Go ExecStmt.PointGet short path)", func(t *testing.T) {
+		meta := &StmtExecMeta{
+			IsSingleTablePointEq: true,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				return `{"txn_scope":"global","start_ts":0,"for_update_ts":0}`, nil
+			},
+		}
+		res := p.AfterPrimaryExec(ctx, meta, 0)
+		require.Empty(t, res.SkipReason)
+		require.Equal(t, uint64(math.MaxUint64), res.ReadTS)
+		require.False(t, res.Pinned)
+		require.True(t, meta.ObservedMaxTS)
+		require.Equal(t, TsSourceLastQueryInfo, res.TsSource)
+	})
+
+	t.Run("zero TS on non-KV query (SELECT 1) or explicit txn stays pinned at 0", func(t *testing.T) {
+		nonKV := &StmtExecMeta{
+			IsSingleTablePointEq: false,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				return `{"txn_scope":"global","start_ts":0,"for_update_ts":0}`, nil
+			},
+		}
+		res := p.AfterPrimaryExec(ctx, nonKV, 0)
+		require.Empty(t, res.SkipReason)
+		require.Equal(t, uint64(0), res.ReadTS)
+		require.True(t, res.Pinned)
+		require.False(t, nonKV.ObservedMaxTS)
+
+		explicitTxn := &StmtExecMeta{
+			InExplicitTxn:        true,
+			IsSingleTablePointEq: true,
+			QueryLastQueryInfo: func(context.Context) (string, error) {
+				return `{"txn_scope":"global","start_ts":0,"for_update_ts":0}`, nil
+			},
+		}
+		res2 := p.AfterPrimaryExec(ctx, explicitTxn, 0)
+		require.Empty(t, res2.SkipReason)
+		require.Equal(t, uint64(0), res2.ReadTS)
+		require.True(t, res2.Pinned)
+		require.False(t, explicitTxn.ObservedMaxTS)
+	})
 }

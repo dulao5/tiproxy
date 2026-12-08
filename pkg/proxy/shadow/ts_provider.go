@@ -169,7 +169,14 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 		effectiveTS = max(info.StartTS, info.ForUpdateTS)
 	}
 
-	if effectiveTS == math.MaxUint64 {
+	// Stock Go TiDB v8.5.8 executes autocommit PK/UK PointGet queries at MaxTS
+	// (math.MaxUint64) without allocating a PD TSO. On the PointGet short path
+	// (ExecStmt.PointGet, used heavily by prepared statements), Go also skips
+	// activating TxnCtx, so @@tidb_last_query_info reports start_ts=0, for_update_ts=0
+	// even though TiKV was read at MaxUint64. Treat both MaxUint64 and that zero-TS
+	// autocommit single-table point-equality case as unpinned MaxTS rather than a
+	// non-KV zero-TS query (which would trigger mismatch_plan_kv_under_zero_ts).
+	if effectiveTS == math.MaxUint64 || (effectiveTS == 0 && !meta.InExplicitTxn && !meta.HasSnapshotOrStaleRead && !meta.StaleReadUnknown && meta.IsSingleTablePointEq) {
 		meta.ObservedMaxTS = true
 		return ReadTsResult{
 			ReadTS:   math.MaxUint64,
