@@ -29,6 +29,7 @@ type StmtExecMeta struct {
 	IsReadCommitted        bool
 	IsolationUnknown       bool
 	HasSnapshotOrStaleRead bool
+	StaleReadUnknown       bool
 	CachedTxnTS            uint64
 	IsSingleTablePointEq   bool
 	KnownMaxTSTemplate     bool
@@ -115,9 +116,9 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 	}
 
 	// S3/S4 option (a): for autocommit single-table equality point gets already
-	// confirmed to hit Go's MaxTS path (and with no active snapshot/staleness var),
+	// confirmed to hit Go's MaxTS path (and with no active/unknown snapshot/staleness var),
 	// skip the extra @@tidb_last_query_info RTT.
-	if p.SkipPkUkPointGet && !meta.InExplicitTxn && !meta.HasSnapshotOrStaleRead && meta.IsSingleTablePointEq && meta.KnownMaxTSTemplate {
+	if p.SkipPkUkPointGet && !meta.InExplicitTxn && !meta.HasSnapshotOrStaleRead && !meta.StaleReadUnknown && meta.IsSingleTablePointEq && meta.KnownMaxTSTemplate {
 		return ReadTsResult{
 			ReadTS:   math.MaxUint64,
 			Pinned:   false,
@@ -126,9 +127,9 @@ func (p *LastQueryInfoTsProvider) AfterPrimaryExec(ctx context.Context, meta *St
 	}
 
 	// Explicit REPEATABLE READ transaction (when isolation is known RR and no
-	// snapshot/staleness override is active): reuse the cached transaction start_ts
-	// captured on the first successful read in this transaction (0 extra RTTs).
-	if meta.InExplicitTxn && !meta.IsReadCommitted && !meta.IsolationUnknown && !meta.HasSnapshotOrStaleRead && meta.CachedTxnTS > 0 {
+	// snapshot/staleness override is active or unknown): reuse the cached transaction
+	// start_ts captured on the first successful read in this transaction (0 extra RTTs).
+	if meta.InExplicitTxn && !meta.IsReadCommitted && !meta.IsolationUnknown && !meta.HasSnapshotOrStaleRead && !meta.StaleReadUnknown && meta.CachedTxnTS > 0 {
 		return ReadTsResult{
 			ReadTS:   meta.CachedTxnTS,
 			Pinned:   true,

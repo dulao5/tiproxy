@@ -4,6 +4,7 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -128,6 +129,7 @@ type shadowSession struct {
 	txnDirty                bool
 	isReadCommitted         bool
 	oneShotReadCommitted    bool
+	txReadTSActive          bool
 	isolationUnknown        bool
 	snapshotUnknown         bool
 	stalenessUnknown        bool
@@ -144,6 +146,8 @@ type shadowSession struct {
 	resyncGen               uint64
 	resyncBackoff           time.Duration
 	nextResyncAt            time.Time
+	syncFailStreak          int
+	lastSyncFailAt          time.Time
 	resyncPausedBy8146      bool
 	resyncPausedByBindings  bool
 	primaryPrepStmts        map[uint32]*primaryPrepStmt
@@ -312,6 +316,7 @@ func (s *shadowSession) prepareCommand(
 		s.txnDirty = false
 		s.cachedTxnTS = 0
 		s.oneShotReadCommitted = false
+		s.txReadTSActive = false
 	}
 	s.inExplicitTxn = inTxn
 
@@ -460,6 +465,7 @@ func (s *shadowSession) finishCommand(
 	}
 	if (!inTxn && prevInTxn) || ec.classify.EndsTxn {
 		s.oneShotReadCommitted = false
+		s.txReadTSActive = false
 	}
 	if primaryErr != nil {
 		// ERR packets carry no MySQL server_status flags, so an implicit rollback under
@@ -510,24 +516,44 @@ func (s *shadowSession) finishCommand(
 		}
 	}
 	var skipShadowSet, forceShadowAutocommit bool
-	if ec.cmd == pnet.ComQuery && primaryErr == nil && (ec.classify.StmtKind == "set" || ec.classify.StmtKind == "set_side_effect") {
-		skipShadowSet, forceShadowAutocommit = s.observeSetStatement(pnet.ParseQueryPacket(ec.request[1:]))
+	if primaryErr == nil && (ec.classify.StmtKind == "set" || ec.classify.StmtKind == "set_side_effect") {
+		if ec.cmd == pnet.ComQuery {
+			skipShadowSet, forceShadowAutocommit = s.observeSetStatement(pnet.ParseQueryPacket(ec.request[1:]))
+		} else if ec.cmd == pnet.ComStmtExecute {
+			if ps := s.primaryPrepStmts[ec.primaryStmtID]; ps != nil {
+				skipShadowSet, forceShadowAutocommit = s.observeSetStatement(ps.sql)
+			}
+		}
 	}
 
 	// Consume worker-side resync / backoff / bindings feedback before deciding resync eligibility.
-	if s.resyncGen > 0 && s.workerResyncSucceededGen.Load() == s.resyncGen {
+	now := s.now()
+	if !s.lastSyncFailAt.IsZero() && now.Sub(s.lastSyncFailAt) > resyncBackoffMax {
+		s.syncFailStreak = 0
+	}
+	if s.resyncGen > 0 && s.workerResyncSucceededGen.Load() == s.resyncGen && s.syncFailStreak <= 1 {
 		s.clearResyncBackoff()
 	}
 	if s.workerBlockedBindings.Swap(false) {
 		s.resyncPausedByBindings = true
 		s.sessionDirtyNeedsResync = true
 	}
-	if s.workerResyncFailed.Swap(false) {
+	resyncFailed := s.workerResyncFailed.Swap(false)
+	if resyncFailed {
 		s.recordResyncBackoff()
 		s.sessionDirtyNeedsResync = true
 	}
 	if s.workerNeedsResync.Swap(false) {
 		s.sessionDirtyNeedsResync = true
+		if !resyncFailed {
+			// Back off on repeated state-sync failures (e.g. a SET the shadow backend
+			// consistently rejects) so they do not trigger unbounded SHOW SESSION_STATES RTTs.
+			s.lastSyncFailAt = now
+			s.syncFailStreak++
+			if s.syncFailStreak > 1 {
+				s.recordResyncBackoff()
+			}
+		}
 	}
 
 	// Pinning statements (temp table, LOCK TABLES, advisory lock, user-var assignment).
@@ -655,11 +681,15 @@ func (s *shadowSession) finishCommand(
 		isErr := primaryErr != nil || digest.ResultKind == shadow.ResultKindERR
 		isExplain := ec.classify.StmtKind == "explain"
 		effectiveRC := s.isReadCommitted || s.oneShotReadCommitted
-		hasStaleRead := s.tidbSnapshot != "" || s.snapshotUnknown || s.tidbReadStaleness != "" || s.stalenessUnknown
+		// Go applies tidb_snapshot and SET TRANSACTION READ ONLY AS OF TIMESTAMP inside
+		// explicit transactions, but ignores tidb_read_staleness inside explicit transactions.
+		hasActiveSnapshot := s.tidbSnapshot != "" || s.txReadTSActive
+		hasActiveStaleRead := hasActiveSnapshot || (!s.inExplicitTxn && s.tidbReadStaleness != "")
+		staleReadUnknown := s.snapshotUnknown || (!s.inExplicitTxn && s.stalenessUnknown)
 
 		var knownMaxTS bool
 		var maxTSKey string
-		if ec.templateKey != "" && !hasStaleRead {
+		if ec.templateKey != "" && !hasActiveStaleRead && !staleReadUnknown {
 			maxTSKey = s.currentDB + "\x00" + ec.templateKey
 			if count, ok := s.knownMaxTSTemplates[maxTSKey]; ok {
 				count++
@@ -678,9 +708,10 @@ func (s *shadowSession) finishCommand(
 			InExplicitTxn:          s.inExplicitTxn,
 			IsReadCommitted:        effectiveRC,
 			IsolationUnknown:       s.isolationUnknown,
-			HasSnapshotOrStaleRead: hasStaleRead,
+			HasSnapshotOrStaleRead: hasActiveStaleRead,
+			StaleReadUnknown:       staleReadUnknown,
 			CachedTxnTS:            s.cachedTxnTS,
-			IsSingleTablePointEq:   ec.classify.IsSingleTablePointEq && !hasStaleRead,
+			IsSingleTablePointEq:   ec.classify.IsSingleTablePointEq && !hasActiveStaleRead && !staleReadUnknown,
 			KnownMaxTSTemplate:     knownMaxTS,
 			QueryLastQueryInfo: func(_ context.Context) (string, error) {
 				return queryLastQueryInfoOnPrimary(mgr.cmdProcessor, backendIO)
@@ -691,7 +722,7 @@ func (s *shadowSession) finishCommand(
 			s.mgr.Stats().RecordSkip(ec.cmdLabel, tsRes.SkipReason)
 			return
 		}
-		if !isErr && !isExplain && maxTSKey != "" && ec.classify.IsSingleTablePointEq && !hasStaleRead {
+		if !isErr && !isExplain && maxTSKey != "" && ec.classify.IsSingleTablePointEq && !hasActiveStaleRead && !staleReadUnknown {
 			if meta.ObservedMaxTS {
 				if _, exists := s.knownMaxTSTemplates[maxTSKey]; !exists && len(s.knownMaxTSTemplates) < maxKnownMaxTSTemplates {
 					s.knownMaxTSTemplates[maxTSKey] = 1
@@ -700,7 +731,7 @@ func (s *shadowSession) finishCommand(
 				delete(s.knownMaxTSTemplates, maxTSKey)
 			}
 		}
-		if !isErr && !isExplain && meta.ObservedPinnedTS > 0 && s.inExplicitTxn && !effectiveRC && !s.isolationUnknown && !hasStaleRead && s.cachedTxnTS == 0 {
+		if !isErr && !isExplain && meta.ObservedPinnedTS > 0 && s.inExplicitTxn && !effectiveRC && !s.isolationUnknown && !hasActiveStaleRead && !staleReadUnknown && s.cachedTxnTS == 0 {
 			s.cachedTxnTS = meta.ObservedPinnedTS
 		}
 
@@ -764,7 +795,10 @@ func (s *shadowSession) resetPrimaryTracking() {
 	s.txnDirty = false
 	s.isReadCommitted = false
 	s.oneShotReadCommitted = false
-	s.isolationUnknown = false
+	s.txReadTSActive = false
+	// After COM_RESET_CONNECTION / COM_CHANGE_USER, TiDB resets session isolation to the
+	// global default (which may be READ COMMITTED); force the slow path until observed.
+	s.isolationUnknown = true
 	s.snapshotUnknown = false
 	s.stalenessUnknown = false
 	s.cachedTxnTS = 0
@@ -778,6 +812,8 @@ func (s *shadowSession) resetPrimaryTracking() {
 	s.sessionDirtyNeedsResync = false
 	s.resyncPausedBy8146 = false
 	s.resyncPausedByBindings = false
+	s.syncFailStreak = 0
+	s.lastSyncFailAt = time.Time{}
 	s.clearResyncBackoff()
 }
 
@@ -839,11 +875,27 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 		} else {
 			hasOtherVar = true
 		}
-		if v.Value == nil {
+		if !v.IsSystem || v.Value == nil {
 			continue
 		}
+		_, isDefault := v.Value.(*ast.DefaultExpr)
 		switch name {
+		case "tx_read_ts":
+			if isDefault {
+				s.txReadTSActive = false
+				continue
+			}
+			if rawVal, ok := extractSignedLiteral(v.Value); ok {
+				val := strings.TrimSpace(rawVal)
+				s.txReadTSActive = val != "" && val != "0"
+			} else {
+				s.txReadTSActive = true
+			}
 		case "tx_isolation_one_shot":
+			if isDefault {
+				s.isolationUnknown = true
+				continue
+			}
 			rawVal, ok := extractSignedLiteral(v.Value)
 			if !ok {
 				s.isolationUnknown = true
@@ -861,6 +913,10 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 				s.isolationUnknown = true
 			}
 		case "transaction_isolation", "tx_isolation":
+			if isDefault {
+				s.isolationUnknown = true
+				continue
+			}
 			rawVal, ok := extractSignedLiteral(v.Value)
 			if !ok {
 				s.isolationUnknown = true
@@ -884,14 +940,28 @@ func (s *shadowSession) observeSetStatement(sql string) (skipShadowForward bool,
 				}
 			}
 		case "tidb_snapshot":
+			if isDefault {
+				s.tidbSnapshot = ""
+				s.snapshotUnknown = false
+				continue
+			}
 			rawVal, ok := extractSignedLiteral(v.Value)
 			if !ok {
 				s.snapshotUnknown = true
 				continue
 			}
-			s.tidbSnapshot = strings.TrimSpace(rawVal)
+			val := strings.TrimSpace(rawVal)
+			if val == "0" {
+				val = ""
+			}
+			s.tidbSnapshot = val
 			s.snapshotUnknown = false
 		case "tidb_read_staleness":
+			if isDefault {
+				s.tidbReadStaleness = ""
+				s.stalenessUnknown = false
+				continue
+			}
 			rawVal, ok := extractSignedLiteral(v.Value)
 			if !ok {
 				s.stalenessUnknown = true
@@ -1067,8 +1137,19 @@ func (s *shadowSession) workerLoop(ctx context.Context) {
 }
 
 func (s *shadowSession) runTask(ctx context.Context, task shadowTask) {
-	// Always release queue byte reservations even if an unexpected panic occurs inside handleTask.
-	defer s.releaseTaskBytes(task.byteSize)
+	// Per-task panic recovery keeps workerLoop alive on malformed shadow replies and
+	// guarantees queued byte reservations are always released.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Warn("recovered panic in shadow worker task", zap.Any("recover", r))
+			s.closeShadowConn()
+			s.workerDirty = true
+			s.workerResyncFailed.Store(true)
+			s.workerNeedsResync.Store(true)
+			s.mgr.Stats().RecordDrop(shadow.DropReasonExecError)
+		}
+		s.releaseTaskBytes(task.byteSize)
+	}()
 	s.handleTask(ctx, task)
 }
 
@@ -1255,6 +1336,49 @@ func (s *shadowSession) setShadowDeadline(timeout time.Duration) {
 	}
 }
 
+// parseShadowErrPacket parses a MySQL ERR packet from the shadow backend with strict
+// bounds checks so a truncated/malformed shadow reply never panics in pnet.ParseErrorPacket.
+func parseShadowErrPacket(data []byte) error {
+	if len(data) < 3 {
+		return mysql.ErrMalformPacket
+	}
+	if len(data) >= 4 && data[3] == '#' {
+		if len(data) < 9 {
+			return mysql.ErrMalformPacket
+		}
+		return pnet.ParseErrorPacket(data)
+	}
+	return &mysql.MyError{
+		Code:    binary.LittleEndian.Uint16(data[1:3]),
+		State:   "HY000",
+		Message: string(data[3:]),
+	}
+}
+
+// parseShadowInitialHandshake validates the minimum length and NUL terminators of an
+// initial handshake packet from the shadow backend before calling pnet.ParseInitialHandshake.
+func parseShadowInitialHandshake(data []byte) (*pnet.InitialHandshake, error) {
+	if len(data) < 2 {
+		return nil, mysql.ErrMalformPacket
+	}
+	nul := bytes.IndexByte(data[1:], 0)
+	if nul < 0 {
+		return nil, mysql.ErrMalformPacket
+	}
+	pos := 1 + nul + 1 + 4 + 8 + 1 + 2
+	if len(data) < pos {
+		return nil, mysql.ErrMalformPacket
+	}
+	if len(data) > pos {
+		// Extended handshake: charset(1) + status(2) + cap_upper(2) + auth_len(1) + reserved(10) + salt2(13) + plugin\0.
+		pluginStart := pos + 1 + 2 + 2 + 1 + 10 + 13
+		if len(data) <= pluginStart || bytes.IndexByte(data[pluginStart:], 0) < 0 {
+			return nil, mysql.ErrMalformPacket
+		}
+	}
+	return pnet.ParseInitialHandshake(data), nil
+}
+
 func (s *shadowSession) handshakeShadow(shadowIO pnet.PacketIO, authSnap shadowAuthSnapshot, sessionToken string, backendTLS *tls.Config) error {
 	if len(sessionToken) == 0 {
 		return errors.New("empty session token")
@@ -1270,9 +1394,12 @@ func (s *shadowSession) handshakeShadow(shadowIO pnet.PacketIO, authSnap shadowA
 		return mysql.ErrMalformPacket
 	}
 	if pnet.IsErrorPacket(serverPkt[0]) {
-		return pnet.ParseErrorPacket(serverPkt)
+		return parseShadowErrPacket(serverPkt)
 	}
-	initHS := pnet.ParseInitialHandshake(serverPkt)
+	initHS, err := parseShadowInitialHandshake(serverPkt)
+	if err != nil {
+		return err
+	}
 	backendCap := initHS.Capability
 
 	// Negotiate capabilities matching client + backend (with plugin auth for tidb_session_token).
@@ -1323,7 +1450,7 @@ func (s *shadowSession) handshakeShadow(shadowIO pnet.PacketIO, authSnap shadowA
 		s.shadowCap = resp.Capability
 		return nil
 	case pnet.ErrHeader.Byte():
-		return pnet.ParseErrorPacket(pkt)
+		return parseShadowErrPacket(pkt)
 	default:
 		return mysql.ErrMalformPacket
 	}
@@ -1477,12 +1604,15 @@ func (s *shadowSession) execShadowPrepare(task shadowTask, timeout time.Duration
 	}
 	switch resp[0] {
 	case pnet.ErrHeader.Byte():
-		myErr := pnet.ParseErrorPacket(resp)
+		myErr := parseShadowErrPacket(resp)
 		var mErr *mysql.MyError
 		if errors.As(myErr, &mErr) && mErr.Code == errCodeNotSupportedYet {
 			// Statement is not yet supported on tidb-rs; record per-stmt block without dirting session.
 			s.psBlocked[task.primaryStmtID] = true
 			return
+		}
+		if !pnet.IsMySQLError(myErr) {
+			s.closeShadowConn()
 		}
 		s.workerDirty = true
 		s.workerNeedsResync.Store(true)
@@ -1607,7 +1737,7 @@ func (s *shadowSession) sendSimpleCmd(timeout time.Duration, pkt []byte) error {
 	case pnet.OKHeader.Byte(), pnet.EOFHeader.Byte():
 		return nil
 	case pnet.ErrHeader.Byte():
-		return pnet.ParseErrorPacket(resp)
+		return parseShadowErrPacket(resp)
 	default:
 		// Unexpected ResultSet response (should not happen for state sync / COM_SHADOW_EXEC).
 		return s.drainUnexpectedResultSet()
@@ -1625,7 +1755,7 @@ func (s *shadowSession) drainUnexpectedResultSet() error {
 			return mysql.ErrMalformPacket
 		}
 		if pnet.IsErrorPacket(pkt[0]) {
-			return pnet.ParseErrorPacket(pkt)
+			return parseShadowErrPacket(pkt)
 		}
 		if !deprecateEOF && pnet.IsEOFPacket(pkt[0], len(pkt)) {
 			// Wait for second EOF if this was column-end EOF.
@@ -1638,7 +1768,7 @@ func (s *shadowSession) drainUnexpectedResultSet() error {
 					return mysql.ErrMalformPacket
 				}
 				if pnet.IsErrorPacket(pkt2[0]) {
-					return pnet.ParseErrorPacket(pkt2)
+					return parseShadowErrPacket(pkt2)
 				}
 				if pnet.IsEOFPacket(pkt2[0], len(pkt2)) {
 					return nil
@@ -1712,7 +1842,11 @@ func (s *shadowSession) applyPrimarySessionStatesMeta(rawJSON string) {
 		}
 	}
 	if snap, ok := parsed.SysVars["tidb_snapshot"]; ok {
-		s.tidbSnapshot = strings.TrimSpace(snap)
+		v := strings.TrimSpace(snap)
+		if v == "0" {
+			v = ""
+		}
+		s.tidbSnapshot = v
 		s.snapshotUnknown = false
 	} else {
 		s.tidbSnapshot = ""

@@ -109,6 +109,7 @@ type mockShadowServer struct {
 	failBindings      atomic.Bool
 	failNonStateSet   atomic.Bool
 	sendEmptyOnShadow atomic.Bool
+	sendShortErr      atomic.Bool
 	inExecCh          chan struct{}
 
 	mu         sync.Mutex
@@ -237,6 +238,12 @@ func (s *mockShadowServer) handleConn(conn net.Conn, lg *zap.Logger) {
 
 		if s.sendEmptyOnShadow.Load() && req[0] == shadow.ComShadowExec {
 			if err := pktIO.WritePacket([]byte{}, true); err != nil {
+				return
+			}
+			continue
+		}
+		if s.sendShortErr.Load() && req[0] == shadow.ComShadowExec {
+			if err := pktIO.WritePacket([]byte{pnet.ErrHeader.Byte()}, true); err != nil {
 				return
 			}
 			continue
@@ -679,6 +686,37 @@ func TestShadowSessionSetIsolationAndStalenessTracking(t *testing.T) {
 	require.False(t, s.stalenessUnknown)
 	require.Empty(t, s.tidbSnapshot)
 	require.Empty(t, s.tidbReadStaleness)
+
+	// User variables with matching names must NOT alter system-variable tracking.
+	s.observeSetStatement("SET SESSION transaction_isolation = 'READ-COMMITTED'")
+	require.True(t, s.isReadCommitted)
+	s.observeSetStatement("SET @transaction_isolation = 'REPEATABLE-READ'")
+	require.True(t, s.isReadCommitted)
+
+	// SET tidb_snapshot = DEFAULT and '0' clear active/unknown snapshot state.
+	s.observeSetStatement("SET tidb_snapshot = @ts")
+	require.True(t, s.snapshotUnknown)
+	s.observeSetStatement("SET tidb_snapshot = DEFAULT")
+	require.False(t, s.snapshotUnknown)
+	require.Empty(t, s.tidbSnapshot)
+	s.observeSetStatement("SET tidb_snapshot = '0'")
+	require.Empty(t, s.tidbSnapshot)
+
+	// SET tidb_read_staleness = DEFAULT clears staleness.
+	s.observeSetStatement("SET @@tidb_read_staleness = @stale")
+	require.True(t, s.stalenessUnknown)
+	s.observeSetStatement("SET @@tidb_read_staleness = DEFAULT")
+	require.False(t, s.stalenessUnknown)
+	require.Empty(t, s.tidbReadStaleness)
+
+	// SET TRANSACTION READ ONLY AS OF TIMESTAMP tracks tx_read_ts.
+	s.observeSetStatement("SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'")
+	require.True(t, s.txReadTSActive)
+
+	// Session reset assumes unknown isolation (global default may be RC).
+	s.resetPrimaryTracking()
+	require.True(t, s.isolationUnknown)
+	require.False(t, s.txReadTSActive)
 }
 
 type shadowTestHarness struct {
@@ -1117,4 +1155,55 @@ func TestShadowSessionEmptyReplyNoByteLeak(t *testing.T) {
 		return h.mgr.shadowSess.connQueueBytes.Load() == 0 && h.shadowMgr.globalQueueBytes.Load() == 0 &&
 			h.shadowMgr.Stats().Snapshot().DroppedOther >= 1
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestShadowSessionShortErrPacketKeepsWorkerAlive(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+
+	// Initial attach.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Pause shadow, configure a truncated 1-byte ERR packet ({0xff}), and queue 4 compares.
+	// The worker must not panic/exit; all queued tasks must drain and release globalQueueBytes.
+	h.shadowSrv.sendShortErr.Store(true)
+	h.shadowSrv.pause()
+	for i := range 4 {
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = "+string(rune('2'+i))), 4)
+	}
+	h.shadowSrv.resume()
+
+	require.Eventually(t, func() bool {
+		return len(h.mgr.shadowSess.taskCh) == 0 &&
+			h.mgr.shadowSess.connQueueBytes.Load() == 0 &&
+			h.shadowMgr.globalQueueBytes.Load() == 0 &&
+			h.shadowMgr.Stats().Snapshot().DroppedOther >= 4
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestShadowSessionRepeatedRejectedSetBacksOff(t *testing.T) {
+	h := newShadowTestHarness(t, nil)
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	h.mgr.shadowSess.nowFunc = func() time.Time { return now }
+
+	// Initial attach.
+	h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 1"), 4)
+	require.Eventually(t, func() bool {
+		return len(h.shadowSrv.recorded()) >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+	hitsAfterAttach := h.showStateHits.Load()
+
+	// Shadow rejects every SET; 10 rapid SET+SELECT cycles must back off instead of issuing 10 SHOW SESSION_STATES.
+	h.shadowSrv.failNonStateSet.Store(true)
+	for range 10 {
+		h.runCmd(pnet.MakeQueryPacket("SET @unsupported_var = 1"), 1)
+		require.Eventually(t, func() bool {
+			return len(h.mgr.shadowSess.taskCh) == 0 && h.mgr.shadowSess.connQueueBytes.Load() == 0
+		}, 2*time.Second, 10*time.Millisecond)
+		h.runCmd(pnet.MakeQueryPacket("SELECT a FROM t WHERE k = 2"), 4)
+	}
+	extraHits := h.showStateHits.Load() - hitsAfterAttach
+	require.LessOrEqual(t, extraHits, int32(2), "repeated rejected SETs must back off SHOW SESSION_STATES")
 }

@@ -499,6 +499,84 @@ func TestRecoverPanic(t *testing.T) {
 	certManager.Close()
 }
 
+func TestForceCloseBlockedBackend(t *testing.T) {
+	lg, _ := logger.CreateLoggerForTest(t)
+
+	// Mock backend that completes MySQL handshake and then blocks indefinitely on COM_QUERY.
+	beLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = beLn.Close() }()
+
+	queryEntered := make(chan struct{}, 1)
+	unblockBackend := make(chan struct{})
+	defer close(unblockBackend)
+	go func() {
+		conn, err := beLn.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		io := pnet.NewPacketIO(conn, lg.Named("mock_be"), 0)
+		var salt [20]byte
+		caps := pnet.ClientProtocol41 | pnet.ClientSecureConnection | pnet.ClientPluginAuth | pnet.ClientDeprecateEOF
+		if err := io.WritePacket(pnet.MakeInitialHandshake(caps, salt, "mysql_native_password", "8.0.11-TiDB", 1), true); err != nil {
+			return
+		}
+		if _, err := io.ReadPacket(); err != nil {
+			return
+		}
+		if err := io.WritePacket([]byte{pnet.OKHeader.Byte(), 0, 0, 0x02, 0x00, 0, 0}, true); err != nil {
+			return
+		}
+		io.ResetSequence()
+		if _, err := io.ReadPacket(); err != nil {
+			return
+		}
+		select {
+		case queryEntered <- struct{}{}:
+		default:
+		}
+		<-unblockBackend
+	}()
+
+	certManager := cert.NewCertManager()
+	require.NoError(t, certManager.Init(&config.Config{}, lg, nil))
+	defer certManager.Close()
+
+	rt := router.NewStaticRouter([]string{beLn.Addr().String()})
+	server, err := NewSQLServer(lg, &config.Config{}, certManager, id.NewIDManager(), nil, nil, &mockHsHandler{
+		getRouter: func(_ backend.ConnContext, _ *pnet.HandshakeResp) (router.Router, error) {
+			return rt, nil
+		},
+	}, nil, nil)
+	require.NoError(t, err)
+	server.Run(context.Background(), nil)
+
+	_, port, err := net.SplitHostPort(server.listeners[0].Addr().String())
+	require.NoError(t, err)
+	mdb, err := sql.Open("mysql", fmt.Sprintf("root@tcp(127.0.0.1:%s)/", port))
+	require.NoError(t, err)
+	defer func() { _ = mdb.Close() }()
+
+	queryDone := make(chan error, 1)
+	go func() {
+		_, qErr := mdb.Exec("SELECT SLEEP(3600)")
+		queryDone <- qErr
+	}()
+
+	select {
+	case <-queryEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend never received blocked query")
+	}
+
+	start := time.Now()
+	server.PreClose()
+	require.NoError(t, server.Close())
+	require.Less(t, time.Since(start), time.Second, "SQLServer.Close must interrupt connections blocked on backend I/O")
+	require.Error(t, <-queryDone)
+}
+
 func TestPublicEndpoint(t *testing.T) {
 	tests := []struct {
 		publicEndpoints []string

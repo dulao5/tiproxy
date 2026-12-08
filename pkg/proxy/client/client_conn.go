@@ -91,11 +91,12 @@ func (cc *ClientConnection) CheckBackend() {
 	cc.connMgr.CheckBackend()
 }
 
-// ForceClose interrupts blocked client socket I/O from another goroutine (such as
-// SQLServer.Close) without resetting or returning pooled bufio buffers owned by
+// ForceClose interrupts blocked client and backend socket I/O from another goroutine
+// (such as SQLServer.Close) without resetting or returning pooled bufio buffers owned by
 // the connection goroutine; the connection goroutine's deferred Close() releases
 // those buffers and closes connMgr once Run exits.
 func (cc *ClientConnection) ForceClose() error {
+	cc.connMgr.InterruptBackend()
 	if cc.rawConn == nil {
 		return nil
 	}

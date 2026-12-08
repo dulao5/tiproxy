@@ -141,7 +141,7 @@ max-queue-age = "60s"
 
 ## 5. Turning Shadow Reads On and Off Live (No Restart)
 
-All `[shadow]` fields are `reloadable:"true"`. Toggle shadow reads on or off via TiProxy's admin config API:
+Most `[shadow]` fields are `reloadable:"true"` (`max-concurrency` requires a restart, and `max-conn-queue-len` applies to new connections). Toggle shadow reads on or off via TiProxy's admin config API:
 
 ```bash
 # Turn shadow reads OFF immediately (existing shadow queues drain/stop; primary unaffected):

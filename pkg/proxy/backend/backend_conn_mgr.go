@@ -967,6 +967,15 @@ func (mgr *BackendConnManager) dialBackend(ctx context.Context, backend router.B
 	return dialer.DialContext(ctx, "tcp", addr)
 }
 
+// InterruptBackend interrupts any blocked backend socket I/O from another goroutine
+// (such as SQLServer.Close during forced shutdown) using only atomic snapshot reads,
+// without acquiring processLock or freeing pooled bufio buffers.
+func (mgr *BackendConnManager) InterruptBackend() {
+	if backendIO := mgr.loadBackendIO(); backendIO != nil {
+		_ = backendIO.GracefulClose()
+	}
+}
+
 // Close releases all resources.
 func (mgr *BackendConnManager) Close() error {
 	// BackendConnMgr may close even before connecting, so protect the members with a lock.
